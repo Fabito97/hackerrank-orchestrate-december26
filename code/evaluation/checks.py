@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
 from collections import defaultdict
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -16,7 +18,11 @@ from google import genai
 from pydantic import BaseModel, Field
 
 from agent import DEFAULT_MODEL, UsageTracker, estimate_cost_usd, extract_json_object
-from creative import CreativeInspector
+from creative import (
+    CreativeInspector,
+    check_deterministic_creative_eligibility,
+    verify_trace_visual_inspection,
+)
 from evidence import DatasetStore
 from measurement import reconcile_case
 from measurement.reconciler import classify_ad_limits, round_display
@@ -209,10 +215,206 @@ def _extract_expected_test_cost(combined_text: str) -> Optional[Decimal]:
     return Decimal("2") * arm_c + fee_c
 
 
+_MONTH_MAP = {
+    "january": 1, "jan": 1,
+    "february": 2, "feb": 2,
+    "march": 3, "mar": 3,
+    "april": 4, "apr": 4,
+    "may": 5,
+    "june": 6, "jun": 6,
+    "july": 7, "jul": 7,
+    "august": 8, "aug": 8,
+    "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10,
+    "november": 11, "nov": 11,
+    "december": 12, "dec": 12,
+}
+
+_WORD_NUM_MAP = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+
+
+def _parse_date_token(text: str, ref_year: int) -> Optional[date]:
+    m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", text)
+    if m_iso:
+        return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+    m_md = re.search(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{1,2})\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_md:
+        return date(ref_year, _MONTH_MAP[m_md.group(1).lower()], int(m_md.group(2)))
+    return None
+
+
+def _extract_expected_test_schedule(
+    request: MarketingRequest,
+    evidence: CaseEvidence,
+) -> Optional[dict[str, Any]]:
+    """Independently compute test deadline feasibility from governing ad_limits and request.question."""
+    q = request.question
+    # Find result deadline in question (e.g., "by January 31", "by December 13", "by February 25", "review is on December 13")
+    m_dl = re.search(
+        r"(?:report\s+by|settle\s+by|result\s+by|settled\s+result\s+by|readout\s+by|review\s+is\s+on|by\s+the)\s+"
+        r"((?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}|\d{4}-\d{2}-\d{2})",
+        q,
+        re.IGNORECASE,
+    )
+    if not m_dl:
+        m_dl = re.search(
+            r"((?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2})\s+(?:result\s+deadline|readout)",
+            q,
+            re.IGNORECASE,
+        )
+    if not m_dl:
+        return None
+    result_deadline = _parse_date_token(m_dl.group(1), request.as_of.year)
+    if result_deadline is None:
+        return None
+
+    # Gather governing ad_limit reasons only (never superseded/provisional)
+    limits_by_pair: dict[tuple[str, str], list[AdLimitRecord]] = defaultdict(list)
+    for lim in evidence.ad_limits:
+        limits_by_pair[(lim.scope_id, lim.ad_id)].append(lim)
+    gov_reasons: list[str] = []
+    for lims in limits_by_pair.values():
+        gov, _, _ = classify_ad_limits(lims, request.decision_deadline)
+        if gov and gov.reason and gov.reason not in gov_reasons:
+            gov_reasons.append(gov.reason)
+
+    for reason in gov_reasons:
+        low = reason.lower()
+        if "days after delivery" not in low:
+            continue
+
+        # Parse start date
+        m_start = re.search(
+            r"(?:test\s+slot\s+is|begins|start)\s+"
+            r"((?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}|\d{4}-\d{2}-\d{2})",
+            reason,
+            re.IGNORECASE,
+        )
+        if not m_start:
+            continue
+        start_dt = _parse_date_token(m_start.group(1), request.as_of.year)
+        if start_dt is None:
+            continue
+
+        # Parse review days after delivery
+        m_rev = re.search(
+            r"allow\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:more\s+)?days?\s+after\s+delivery",
+            low,
+        )
+        if not m_rev:
+            continue
+        rev_tok = m_rev.group(1)
+        review_days = int(rev_tok) if rev_tok.isdigit() else _WORD_NUM_MAP[rev_tok]
+
+        # Pattern 1: Single slot ("book/takes N ... with A available per arm ... D assigned/assign ... per day")
+        m_need = re.search(r"(?:book|takes|needs?)\s+(\d+)\s+(?:distinct|unique|assigned)", low)
+        m_avail = re.search(r"(\d+)\s+(?:approved\s+unique\s+users\s+|)available\s+per\s+arm", low)
+        m_rate = re.search(r"(?:assign(?:ed)?|delivers?)\s+(\d+)\s+per\s+arm\s+(?:per|each)\s+day|(\d+)\s+assigned\s+per\s+arm\s+per\s+day", low)
+        if m_need and m_rate and "mutually exclusive" not in low:
+            needed = int(m_need.group(1))
+            avail = int(m_avail.group(1)) if m_avail else needed
+            per_day = int(m_rate.group(1) or m_rate.group(2))
+            del_days = math.ceil(needed / per_day) if per_day > 0 else 999
+            ready_dt = start_dt + timedelta(days=del_days + review_days)
+            fits = (needed <= avail) and (ready_dt <= result_deadline)
+            return {
+                "start_date": start_dt.isoformat(),
+                "result_deadline": result_deadline.isoformat(),
+                "delivery_days": del_days,
+                "review_days": review_days,
+                "ready_date": ready_dt.isoformat(),
+                "fits_deadline": fits,
+            }
+
+        # Pattern 2: Multi-slot mutually exclusive ("Standard ... Accelerated ...")
+        if "mutually exclusive" in low:
+            slot_fits = False
+            best_ready: Optional[date] = None
+            for clause in re.split(r"(?<=\.)\s+", reason):
+                cl = clause.lower()
+                sn = re.search(r"needs?\s+(\d+)\s+(?:assigned\s+users\s+)?per\s+arm", cl)
+                sr = re.search(r"delivers?\s+(\d+)\s+per\s+arm\s+per\s+day", cl)
+                sa = re.search(r"(\d+)\s+(?:approved\s+unique\s+users\s+per\s+arm|available\s+per\s+arm)", cl)
+                if sn and sr and sa:
+                    n_req = int(sn.group(1))
+                    r_day = int(sr.group(1))
+                    n_av = int(sa.group(1))
+                    d_days = math.ceil(n_req / r_day) if r_day > 0 else 999
+                    rd = start_dt + timedelta(days=d_days + review_days)
+                    if n_req <= n_av and rd <= result_deadline:
+                        slot_fits = True
+                        best_ready = rd
+            return {
+                "start_date": start_dt.isoformat(),
+                "result_deadline": result_deadline.isoformat(),
+                "review_days": review_days,
+                "ready_date": best_ready.isoformat() if best_ready else None,
+                "fits_deadline": slot_fits,
+            }
+    return None
+
+
+def _validate_analyzed_comparison(
+    comp: dict[str, Any],
+    ab_arms: list[Any],
+    rationale: str,
+) -> list[str]:
+    """Validate that an analyzed comparison covers both arms, change, controls, metrics, and consequence."""
+    errs: list[str] = []
+    cid = comp.get("comparison_id") or "<missing>"
+    arms = comp.get("arms")
+    varied = comp.get("varied")
+    held = comp.get("held_fixed")
+    finding = comp.get("finding")
+
+    if not isinstance(arms, list) or len(arms) < 2 or not all(isinstance(a, str) and a.strip() for a in arms):
+        errs.append(f"Analyzed comparison {cid} missing at least 2 valid arms")
+    if not isinstance(varied, list) or len(varied) < 1 or not all(isinstance(v, str) and v.strip() for v in varied):
+        errs.append(f"Analyzed comparison {cid} missing varied element(s)")
+    if not isinstance(held, list) or len(held) < 1 or not all(isinstance(h, str) and h.strip() for h in held):
+        errs.append(f"Analyzed comparison {cid} missing held_fixed condition(s)")
+    if not isinstance(finding, str) or len(finding.strip()) < 12:
+        errs.append(f"Analyzed comparison {cid} missing substantive finding")
+    else:
+        # Require quantitative metric/outcome evidence in finding
+        if not re.search(r"\d", finding):
+            errs.append(f"Analyzed comparison {cid} finding lacks quantitative metric evidence")
+
+    # Verify both completed arms/ads are referenced across arms + finding when known
+    if len(ab_arms) >= 2 and isinstance(arms, list) and isinstance(finding, str):
+        joined = (" ".join(str(x) for x in arms) + " " + finding).lower()
+        matched_arms = 0
+        for ab_row in ab_arms:
+            if ab_row.arm_id.lower() in joined or ab_row.delivery_id.lower() in joined:
+                matched_arms += 1
+        # Fallback: at least 2 distinct arm strings present in arms list
+        if matched_arms < 2 and len({str(a).strip().lower() for a in arms if str(a).strip()}) < 2:
+            errs.append(f"Analyzed comparison {cid} does not clearly represent both completed arms")
+
+    # Verify decision consequence is present in finding, decision_rule, or rationale
+    dec_rule = comp.get("decision_rule")
+    has_consequence = (
+        (isinstance(dec_rule, str) and len(dec_rule.strip()) >= 8)
+        or (isinstance(finding, str) and len(finding.strip()) >= 20)
+        or len(rationale.strip()) >= 20
+    )
+    if not has_consequence:
+        errs.append(f"Analyzed comparison {cid} missing decision consequence")
+    return errs
+
+
 def _validate_proposed_comparison(
     comp: dict[str, Any],
     unalloc_dec: Decimal,
     combined_pricing_text: str,
+    expected_schedule: Optional[dict[str, Any]] = None,
 ) -> list[str]:
     errs: list[str] = []
     arms = comp.get("arms")
@@ -252,6 +454,20 @@ def _validate_proposed_comparison(
                 )
         except Exception:  # noqa: BLE001
             errs.append("Invalid numeric values in proposed comparison pricing fields")
+
+    if expected_schedule is not None:
+        exp_fits_dl = bool(expected_schedule["fits_deadline"])
+        if "fits_deadline" not in comp or comp["fits_deadline"] is None:
+            errs.append(
+                f"Request specifies test result deadline ({expected_schedule['result_deadline']}) "
+                "but proposed comparison omits fits_deadline"
+            )
+        elif bool(comp["fits_deadline"]) != exp_fits_dl:
+            errs.append(
+                f"Proposed test fits_deadline ({comp['fits_deadline']}) disagrees with independently computed "
+                f"schedule feasibility ({exp_fits_dl}; ready={expected_schedule.get('ready_date')}, "
+                f"deadline={expected_schedule['result_deadline']})"
+            )
     return errs
 
 
@@ -376,8 +592,11 @@ def evaluate_case_deterministic(
         elif exp_s is not None and (got_s is None or abs(float(got_s) - exp_s) > 0.05):
             rs_failures.append(f"Secondary value mismatch for {aid}/{sid}: got {got_s}, expected {exp_s}")
 
-    # Verify comparisons_json completeness, analyzed IDs, and required follow-ups
-    valid_comp_ids = {ab.comparison_id for ab in evidence.ab_tests}
+    # Verify comparisons_json completeness, analyzed IDs/content, and required follow-ups
+    ab_by_cid: dict[str, list[Any]] = defaultdict(list)
+    for ab in evidence.ab_tests:
+        ab_by_cid[ab.comparison_id].append(ab)
+    valid_comp_ids = set(ab_by_cid.keys())
     try:
         unalloc_dec = Decimal(str(row.get("unallocated_budget_usd", "0")))
     except Exception:  # noqa: BLE001
@@ -386,6 +605,7 @@ def evaluate_case_deterministic(
     combined_pricing_text = request.question + "\n" + "\n".join(
         (lim.reason or "") for lim in evidence.ad_limits
     )
+    expected_schedule = _extract_expected_test_schedule(request, evidence)
     has_proposed = False
     present_analyzed: set[str] = set()
     for comp in comparisons:
@@ -396,9 +616,17 @@ def evaluate_case_deterministic(
                 present_analyzed.add(str(cid_ref))
             if cid_ref and cid_ref not in valid_comp_ids:
                 rs_failures.append(f"Analyzed comparison_id {cid_ref} not found in ab_tests <= as_of")
+            else:
+                rs_failures.extend(
+                    _validate_analyzed_comparison(comp, ab_by_cid.get(str(cid_ref), []), rationale)
+                )
         elif st == "proposed":
             has_proposed = True
-            rs_failures.extend(_validate_proposed_comparison(comp, unalloc_dec, combined_pricing_text))
+            rs_failures.extend(
+                _validate_proposed_comparison(
+                    comp, unalloc_dec, combined_pricing_text, expected_schedule=expected_schedule
+                )
+            )
 
     for ab_cid in sorted(valid_comp_ids):
         if ab_cid not in present_analyzed:
@@ -440,6 +668,25 @@ def evaluate_case_deterministic(
         spend_by_scope[str(sid)] += amt
         spend_by_pair[(str(aid), str(sid))] += amt
 
+    # Independently derive creative eligibility for all candidates BEFORE decision/objective/package checks
+    trace_tool_calls: list[dict[str, Any]] = (
+        trace.get("tool_calls", []) if (trace and isinstance(trace.get("tool_calls"), list)) else []
+    )
+    creative_elig_by_pair: dict[tuple[str, str], Any] = {}
+    creative_disqualified_pairs: set[tuple[str, str]] = set()
+    for c in candidates:
+        pair = (c.ad_id, c.scope_id)
+        elig = check_deterministic_creative_eligibility(evidence, c.ad_id, c.scope_id)
+        creative_elig_by_pair[pair] = elig
+        if not elig.deterministic_pass:
+            creative_disqualified_pairs.add(pair)
+        elif elig.requires_visual_inspection and trace is not None:
+            inspected, vis_verdict, _ = verify_trace_visual_inspection(
+                evidence, trace_tool_calls, c.ad_id, c.scope_id
+            )
+            if inspected and vis_verdict is False:
+                creative_disqualified_pairs.add(pair)
+
     # Require every funded pair to be a valid campaign ad in an eligible scope, with metrics reported
     is_single_booking = "round the projected count down" in request.question.lower()
     for (aid, sid), pair_amt in spend_by_pair.items():
@@ -457,6 +704,31 @@ def evaluate_case_deterministic(
             dc_failures.append(f"Funded ad_variant_id {aid} does not exist in case deliveries/ads")
         elif ad.ad_source != "campaign":
             dc_failures.append(f"Funded non-campaign ({ad.ad_source}) ad {aid}")
+
+        elig = creative_elig_by_pair.get((aid, sid))
+        if elig is not None:
+            if not elig.deterministic_pass:
+                dc_failures.append(
+                    f"Funded creatively disqualified placement ({aid}, {sid}) under {elig.governing_limit_id}: "
+                    f"{elig.deterministic_failure}"
+                )
+            elif elig.requires_visual_inspection and trace is not None:
+                inspected, vis_verdict, vis_note = verify_trace_visual_inspection(
+                    evidence, trace_tool_calls, aid, sid
+                )
+                if not inspected:
+                    ev_failures.append(
+                        f"Funded visually-gated placement ({aid}, {sid}) without in-window visual inspection "
+                        f"for {elig.governing_limit_id} ({vis_note})"
+                    )
+                    dc_failures.append(
+                        f"Unsupported spend on uninspected visually-gated placement ({aid}, {sid})"
+                    )
+                elif vis_verdict is False:
+                    dc_failures.append(
+                        f"Funded visually-gated placement ({aid}, {sid}) despite NON_COMPLIANT inspection "
+                        f"against {elig.governing_limit_id}"
+                    )
 
         cand = cand_map.get((aid, sid))
         if cand is None:
@@ -513,6 +785,7 @@ def evaluate_case_deterministic(
             c
             for c in candidates
             if c.fundable
+            and (c.ad_id, c.scope_id) not in creative_disqualified_pairs
             and c.primary_value is not None
             and (request.objective != "net_value" or c.primary_value > Decimal("0"))
         ]
@@ -586,7 +859,11 @@ def evaluate_case_deterministic(
     # Standalone check for trace-reported fixed packages (non-single-booking, e.g. case_293):
     # Verify exact sum of chosen non-conflicting package legs and combined secondary rate
     if constraints.fixed_packages and not is_single_booking:
-        opts = constraints.fixed_packages
+        opts = [
+            o
+            for o in constraints.fixed_packages
+            if not any((lg.ad_id, lg.scope_id) in creative_disqualified_pairs for lg in o.legs)
+        ]
         n = len(opts)
         matched_valid = False
         best_feasible_obj: Optional[Decimal] = None

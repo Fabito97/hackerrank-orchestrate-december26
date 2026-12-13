@@ -1,5 +1,70 @@
 # Implementation Audit Findings
 
+## Working tree recheck after 951d3ec - 2026-12-13
+
+**Verdict: the 14 previous allocation issues are corrected. Hold submission for the remaining issues below.** This section supersedes the earlier review. All eight local regression tests passed. The deterministic evaluator returned 500 PASS. I reversed each of the 14 changes individually in memory and all 14 failed. No model calls were made.
+
+### High priority saved-plan issues
+
+| Case | Evidence and impact | Recommended correction |
+|---|---|---|
+| case_233 | The trace turns ad-limit_31 ($96 for ad_28 in scope_301 only) into a shared cap over two markets. The CSV funds only Dallas and leaves $119. The rationale claims another $75 in Houston and $44 left. Houston scope_302 is eligible and ad_29 passes at 7.84% against 10%. | Restrict the cap to its signed pair. Fund $96 and $75, leaving $44. The $64 minimum test cannot fit. Verify shared caps independently of the trace. |
+| case_91 | The request requires at least $24 of media per arm. The proposal prices two arms at $24 total and reports that $27 is enough. | Use a minimum of $48. The shortfall is $21. |
+| case_374 | The request explicitly asks for a comparison. The output contains none. | Include the design and switching rule. Two $20 arms plus $16 setup require $56, exceeding the $37 balance by $19. |
+| case_305 | The inspector found the safety headline in ad_213 but rejected it because the model-check caption was absent from the image. The catalog supplies that caption separately. Signed ad-limit_891 covers the package including caption and CTA. The plan withholds all $120 despite the qualifying headline, caption and 8.82% rejection rate against 12%. | Assess the image and caption together. Fund ad_213 up to $120 and propose one change instead of varying both caption position and headline styling. |
+
+### Remaining evaluator and generator gaps
+
+- Removing the entire comparison array still returned PASS in all 14 requests containing “of media per arm”. The pricing pattern in `code/evaluation/checks.py` misses that wording. Recognize minimums separately from exact fees. Case_113 adds an unsupported $10 setup fee. Cases 122, 233, 352, 446 and 490 lack structured estimates despite pricing instructions. Validate feasibility against the final rollout and reconcile the rationale to the same amounts.
+- In a local case_93 toolbox test, two `VERDICT: UNCERTAIN` observations allowed $155 for the silver phone. The saved case correctly funds the dark phone. In `code/tools.py:566-620` and `code/evaluation/checks.py:676-731`, require positive evidence for the applicable cue. Distinguish absent, ambiguous and conflicting verdicts. Review legacy observations before invalidating otherwise supported results.
+- Case_126 now rejects a minimal comparison stub. Replacing both arms with nonexistent ad IDs and reporting 999999 outcomes still passed. `_validate_analyzed_comparison` accepts two distinct strings and any digit. Join arm deliveries to their actual ad IDs and check numerical claims.
+
+### Verified artifacts and next steps
+
+All 500 serialized plans match the CSV, with 569 allocations. The ZIP passes integrity testing and includes the new Python files. The retained ledger matches 1,236 calls, 5,908,097 tokens and $0.5933 across all 500 cases under the existing attribution convention. There are still 425 untagged legacy traces. Avoid an unrestricted resume on a free account. Add local regression tests for the cases above, regenerate affected plans through the API, re-evaluate all rows and refresh the archives. The new eligibility module and regression file were untracked at review time. Include both in the implementation commit. Transcript archives remain outstanding.
+
+## Recheck of 951d3ec - 2026-12-13
+
+**Hold submission for creative eligibility corrections.** This section supersedes earlier reviews. The deterministic evaluator returned 500 PASS, yet 14 of the 30 explicit follow-up requests fund a creative inconsistent with, or insufficiently supported by, the signed placement requirements. These account for $1,980 of recommended spend. The review used the catalog, original stills, body copy and sampled frames from the delivered windows. Frame sampling can establish visible cues but cannot rule out every fleeting cue. No provider calls or scored-file edits were made.
+
+### High - Enforce creative eligibility before ranking
+
+Each row identifies the signed ad-limit suffixes, current funding and the better-supported candidate. Both candidates pass the reported secondary check and the alternative has sufficient signed capacity. Times are seconds from the linked original. Verify full windows before regeneration, especially wrapper readability in case_397.
+
+| Case | Limits | USD | Funded to recommended | Evidence |
+|---|---|---:|---|---|
+| case_71 | 819/820 | 150 | ad_201 to ad_200 | At 1.0 and 2.7 the runner faces the camera with the training caption. At 33.8 the cited ad_201 segment shows a side profile without that caption. |
+| case_93 | 903/904 | 155 | ad_215 to ad_214 | The approved dark phone is in the Android-named asset. The funded iPhone-named asset shows silver. |
+| case_127 | 795/796 | 145 | ad_197 to ad_196 | At 3.1 the unpriced “Same phones” message is visible. At 10.0 the funded version advertises $25. |
+| case_228 | 813/814 | 145 | ad_199 to ad_198 | The populated weekly schedule appears at 7.6 and 10.9. The funded window ends at 5.2 during setup. |
+| case_241 | 879/880 | 140 | ad_210 to ad_211 | The funded PDF cover says “for Financial Services”. The general cover omits that label. The rationale itself selects ad_211. |
+| case_246 | 855/856 | 125 | ad_207 to ad_206 | At 1.3 the green-sweater speaker has no laptop in view in ad_206. The funded shot prominently features the laptop. |
+| case_249 | 771/772 | 130 | ad_193 to ad_192 | The 10.005-second window exceeds the four-second maximum. The 3.9-second alternative shows the order-ahead message at 3.4. |
+| case_268 | 831/832 | 130 | ad_203 to ad_202 | The setup dialog appears at 4.5. The funded clip shows generated notes at 9.5. |
+| case_391 | 939/940 | 160 | ad_220 to ad_221 | At 7.6 the household asset shows a shared meal table. The funded asset shows solo counter preparation. |
+| case_397 | 873/874 | 160 | ad_208 to ad_209 | At 0.5 “Salted Caramel Creme” is plainly legible in ad_209. The rider shot has a blurred wrapper at the same instant. |
+| case_409 | 897/898 | 120 | ad_213 to ad_212 | The general anchoring still shows a tilted dresser with open drawers. The funded family-context still shows a safety headline. |
+| case_455 | 921/922 | 120 | ad_216 to ad_217 | The catalog body copy of ad_216 is English. Only ad_217 uses the required Telugu copy. |
+| case_456 | 789/790 | 160 | ad_195 to ad_194 | The Quick Share label appears at 9.8 and 11.0 in the later window. The funded opening features the cast. |
+| case_536 | 849/850 | 140 | ad_205 to ad_204 | At 22.8 ad_204 shows the purple payment-links title. The funded ad shows checkout controls at 22.7 and 25.0. |
+
+**Reproduction.** In memory, change only the allocation ad ID to the indicated alternative and run `evaluate_case_deterministic` with the original trace. Nine substitutions fail as suboptimal. Cases 228, 246, 397, 456 and 536 fail because the evaluator accepts only the trace's package menu. These probes isolate the scoring issue. Complete regenerated plans also need matching explanations, references and test designs.
+
+**Cause and correction.** In `code/agent.py:265-280,365-378` inspection is a prompt instruction. The fallback can lock a plan without inspection or exclusions. Seventeen of the 30 traces lack an inspection call, including 71, 93, 126 and 241. Text-only requirements can be checked directly. Require affirmative evidence for mandatory visual conditions before ranking, restrict explicit inspection bounds to the relevant delivery, and withhold unsupported spending. Independently derive eligible options in `code/evaluation/checks.py` before objective or package checks. Test both the submitted and corrected choices. Avoid hardcoding the table into the implementation.
+
+### Remaining validation and implementation gaps
+
+- `code/evaluation/checks.py:385-412` checks completed IDs only. Replacing the analyzed object in case_126 with just status and ID still passes. Verify both arms, actual change, controls, metrics and decision consequence.
+- Changing only `fits_deadline` to false in case_50 passes. Recompute from ad-limit_10 (January 28 plus one delivery day and two reporting days reaches January 31). The combined wrong-price and wrong-date test fails on price alone.
+- `code/agent.py:508-557` accidentally nests extra reference processing inside the completed-test branch. Cases without completed tests lose model-supplied references. When parsing yields None, the branch can call `parsed.get` and raise an exception. Move reference handling under a parsed-dictionary guard independent of comparison availability.
+- The reproduction command still uses default resume despite 436 untagged legacy traces. Avoid running it unbounded on a free account. Preserve the baseline, run local regressions, then regenerate affected cases selectively through the API and verify the assembled output. Transcript archives remain outstanding.
+
+### Verified progress
+
+All 500 unique rows and 571 allocations match the serialized trace plans. The archive passes integrity checks and matches the local implementation, reports, scored traces and ledger. All 96 completed comparison IDs are represented and all 30 explicit requests include proposals. Case_126 now cites an in-window group-chat cue, independently visible at 0.9. Earlier unknown-ad, partial-quote, empty-metrics, incomplete-proposal, inferior net-value, missing priced-test and false-price probes fail as expected. The old case_71 mutation to ad_201 is now a no-op because that ad is already funded.
+
+The usage calculation reconciles under the saved run-tag convention. There are 436 legacy, 59 final_v2 and five final_v3 traces. Attributed usage totals 1,135 calls, 5,379,024 tokens and $0.5231 across all 500 IDs. A further 190 calls are separately disclosed. Legacy attribution still lacks unique attempt IDs.
+
 ## Final implementation review, 2026-12-13
 
 **Verdict for commit 06b09e5: partial remediation.** This section supersedes the earlier baseline below. The saved output combines 437 legacy traces and 63 tagged `final_v2`. I reran the deterministic evaluator locally, without model calls. All 500 rows passed. This verifies the reported result for the saved rows. It does not establish how the revised generator performs on the 437 legacy cases.

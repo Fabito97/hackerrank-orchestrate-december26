@@ -8,7 +8,11 @@ from decimal import Decimal
 from typing import Any, Callable, Optional
 
 from allocation import build_plan
-from creative import CreativeInspector
+from creative import (
+    CreativeInspector,
+    check_deterministic_creative_eligibility,
+    parse_inspection_verdict,
+)
 from evidence import DatasetStore
 from measurement import reconcile_case
 from measurement.reconciler import classify_ad_limits, round_display
@@ -19,6 +23,7 @@ from models import (
     Candidate,
     CaseEvidence,
     DeliveryAssessment,
+    ExcludedPlacement,
     ExtraSafetyCheck,
     FixedPackageLeg,
     FixedPackageOption,
@@ -137,6 +142,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "ad_id": {"type": "string", "description": "The ad_id to inspect."},
+                "scope_id": {
+                    "type": "string",
+                    "description": "Optional scope_id to restrict video window bounds to a specific delivery.",
+                },
                 "question_focus": {
                     "type": "string",
                     "description": "What specific visual detail, on-screen text, shot, or approval cue to verify.",
@@ -277,6 +286,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "setup_fee_usd": {"type": "number"},
                 "delivery_days": {"type": "integer"},
                 "reporting_days": {"type": "integer"},
+                "start_date": {"type": "string", "description": "Optional YYYY-MM-DD test slot start date (defaults to as_of)."},
                 "result_deadline": {"type": "string", "description": "Optional YYYY-MM-DD deadline for test results."},
             },
             "required": ["arm_cost_usd"],
@@ -329,6 +339,7 @@ class CaseToolbox:
         )
         self.locked_plan: Optional[PlanResult] = None
         self.last_test_pricing: Optional[dict[str, Any]] = None
+        self.inspected_results: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     def get_reconciled_candidates(self, args: dict[str, Any]) -> dict[str, Any]:
         req = self.evidence.request
@@ -472,7 +483,16 @@ class CaseToolbox:
     def inspect_creative(self, args: dict[str, Any]) -> dict[str, Any]:
         req = self.evidence.request
         ad_id = args["ad_id"]
+        scope_id = args.get("scope_id")
         focus = args.get("question_focus", "Describe key scenes, on-screen text, and timestamps.")
+        # Always include the active governing creative requirement so the verdict evaluates the exact signed rule
+        gov_reasons: list[str] = []
+        for sid in sorted({d.scope_id for d in self.evidence.deliveries if d.ad_id == ad_id and (scope_id is None or d.scope_id == scope_id)}):
+            elig = check_deterministic_creative_eligibility(self.evidence, ad_id, sid)
+            if elig.governing_reason and elig.governing_reason not in gov_reasons:
+                gov_reasons.append(f"[{elig.governing_limit_id}] {elig.governing_reason}")
+        if gov_reasons:
+            focus = f"{focus}\nGOVERNING SIGNED REQUIREMENT TO CHECK STRICTLY: {' | '.join(gov_reasons)}"
         start_ms = args.get("start_ms")
         end_ms = args.get("end_ms")
         ad = self.evidence.ads.get(ad_id)
@@ -480,20 +500,24 @@ class CaseToolbox:
             ref = self.store.get_reference_record(as_of=req.as_of, ad_id=ad_id)
             if ref.get("ad"):
                 ad = AdRecord(**ref["ad"])
-        ad_del_ids = {d.delivery_id for d in self.evidence.deliveries if d.ad_id == ad_id}
+        ad_del_ids = {
+            d.delivery_id
+            for d in self.evidence.deliveries
+            if d.ad_id == ad_id and (scope_id is None or d.scope_id == scope_id)
+        }
         ad_segs = [s for s in self.evidence.video_segments if s.delivery_id in ad_del_ids]
-        # Clamp inspection to the exact delivered video window when video_segments exist
+        # Strictly clamp inspection bounds to the exact delivered video window when video_segments exist
         if ad_segs:
             del_start = min(s.segment_start_ms for s in ad_segs)
             del_end = max(s.segment_end_ms for s in ad_segs)
-            if start_ms is None:
-                start_ms = del_start
-            if end_ms is None:
-                end_ms = del_end
+            start_ms = del_start if start_ms is None else max(del_start, min(int(start_ms), del_end))
+            end_ms = del_end if end_ms is None else min(del_end, max(int(end_ms), del_start))
+            if end_ms <= start_ms:
+                start_ms, end_ms = del_start, del_end
         inspector = self.creative_inspector or CreativeInspector(self.store.dataset_dir)
         if self.get_client_fn is None:
             return {"status": "unavailable", "error": "No LLM client configured for visual inspection."}
-        return inspector.inspect_asset(
+        res = inspector.inspect_asset(
             case_id=req.case_id,
             ad=ad,
             question_focus=focus,
@@ -506,9 +530,113 @@ class CaseToolbox:
             video_segments=ad_segs,
             timeout_seconds=self.timeout_seconds,
         )
+        if res.get("status") in ("inspected", "text_only"):
+            self.inspected_results[ad_id].append(res)
+        return res
+
+    def _apply_creative_eligibility_gates(
+        self,
+        constraints: AllocationConstraints,
+        *,
+        withhold_uninspected: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Enforce deterministic creative exclusions (copy language, video duration) and visual-verdict gates.
+
+        Returns a list of visually-gated candidates that still lack an in-window inspect_creative call.
+        """
+        existing_ex = {(e.ad_id, e.scope_id) for e in constraints.excluded_placements}
+        uninspected_visual: list[dict[str, Any]] = []
+
+        # Deduplicate (ad_id, scope_id) pairs across deliveries
+        pairs = sorted({(d.ad_id, d.scope_id) for d in self.evidence.deliveries})
+        for aid, sid in pairs:
+            if (aid, sid) in existing_ex or (aid, None) in existing_ex:
+                continue
+            elig = check_deterministic_creative_eligibility(self.evidence, aid, sid)
+            if not elig.deterministic_pass:
+                constraints.excluded_placements.append(
+                    ExcludedPlacement(
+                        ad_id=aid,
+                        scope_id=sid,
+                        reason=f"Creative eligibility gate ({elig.governing_limit_id}): {elig.deterministic_failure}",
+                    )
+                )
+                existing_ex.add((aid, sid))
+                continue
+            if elig.requires_visual_inspection:
+                inspections = self.inspected_results.get(aid, [])
+                matched_verdicts: list[Optional[bool]] = []
+                for res in inspections:
+                    if elig.delivered_window_ms is not None:
+                        rw = res.get("window_ms")
+                        if not (isinstance(rw, list) and len(rw) == 2 and rw[0] is not None and rw[1] is not None):
+                            continue
+                        if int(rw[0]) < elig.delivered_window_ms[0] - 250 or int(rw[1]) > elig.delivered_window_ms[1] + 250:
+                            continue
+                    matched_verdicts.append(parse_inspection_verdict(res))
+
+                if not matched_verdicts:
+                    uninspected_visual.append(
+                        {
+                            "ad_id": aid,
+                            "scope_id": sid,
+                            "delivered_window_ms": list(elig.delivered_window_ms) if elig.delivered_window_ms else None,
+                            "governing_limit_id": elig.governing_limit_id,
+                            "requirement": elig.governing_reason,
+                        }
+                    )
+                    if withhold_uninspected:
+                        constraints.excluded_placements.append(
+                            ExcludedPlacement(
+                                ad_id=aid,
+                                scope_id=sid,
+                                reason=(
+                                    f"Withheld unsupported spend: governing limit {elig.governing_limit_id} "
+                                    "requires affirmative visual inspection before funding."
+                                ),
+                            )
+                        )
+                        existing_ex.add((aid, sid))
+                elif all(v is False for v in matched_verdicts):
+                    constraints.excluded_placements.append(
+                        ExcludedPlacement(
+                            ad_id=aid,
+                            scope_id=sid,
+                            reason=(
+                                f"Visual inspection returned NON_COMPLIANT against governing limit "
+                                f"{elig.governing_limit_id}."
+                            ),
+                        )
+                    )
+                    existing_ex.add((aid, sid))
+                elif withhold_uninspected and not any(v is True for v in matched_verdicts) and any(v is False for v in matched_verdicts):
+                    constraints.excluded_placements.append(
+                        ExcludedPlacement(
+                            ad_id=aid,
+                            scope_id=sid,
+                            reason=(
+                                f"Withheld unsupported spend: visual inspection did not affirmatively confirm "
+                                f"governing limit {elig.governing_limit_id}."
+                            ),
+                        )
+                    )
+                    existing_ex.add((aid, sid))
+        return uninspected_visual
 
     def compute_allocation_plan(self, args: dict[str, Any]) -> dict[str, Any]:
-        self.active_constraints = AllocationConstraints.model_validate(args or {})
+        constraints = AllocationConstraints.model_validate(args or {})
+        uninspected = self._apply_creative_eligibility_gates(constraints, withhold_uninspected=False)
+        if uninspected:
+            return {
+                "status": "visual_inspection_required",
+                "error": (
+                    "Cannot lock allocation plan before inspecting visually-gated candidate(s) "
+                    "within their delivered windows. Call `inspect_creative` for each item below first, "
+                    "then call `compute_allocation_plan` again with any non-compliant placements in `excluded_placements`."
+                ),
+                "uninspected_candidates": uninspected,
+            }
+        self.active_constraints = constraints
         assessments, candidates = reconcile_case(self.evidence, self.active_constraints)
         # Deterministically enforce single-booking floored quote projections when requested
         auto_pkgs = derive_single_booking_packages(self.evidence, candidates)
@@ -569,8 +697,10 @@ class CaseToolbox:
         dl_str = args.get("result_deadline")
         if dl_str:
             dl = date.fromisoformat(dl_str[:10])
+            start_str = args.get("start_date")
+            start_dt = date.fromisoformat(start_str[:10]) if start_str else req.as_of
             total_days = int(args.get("delivery_days", 0)) + int(args.get("reporting_days", 0))
-            ready_date = req.as_of + timedelta(days=total_days)
+            ready_date = start_dt + timedelta(days=total_days)
             resp["estimated_ready_date"] = ready_date.isoformat()
             resp["fits_deadline"] = ready_date <= dl
         self.last_test_pricing = resp

@@ -17,10 +17,10 @@ if str(CODE_DIR) not in sys.path:
 
 from agent import AllocationAgent, DEFAULT_MODEL, SYSTEM_INSTRUCTION, UsageTracker
 from allocation import build_plan
-from creative import CreativeInspector
+from creative import CreativeInspector, check_deterministic_creative_eligibility
 from evidence import DatasetStore, load_requests
 from measurement import reconcile_case
-from models import AllocationConstraints, MarketingRequest, PlanResult
+from models import AllocationConstraints, ExcludedPlacement, MarketingRequest, PlanResult
 from tools import derive_single_booking_packages
 from traces import compute_input_fingerprint, load_plan_from_trace, write_case_trace
 from writer import write_output_csv
@@ -51,6 +51,16 @@ def recommend_case(
         assessments, candidates, plan, tool_calls, constraints = agent.run_case(evidence, store)
     else:
         constraints = AllocationConstraints()
+        for aid, sid in sorted({(d.ad_id, d.scope_id) for d in evidence.deliveries}):
+            elig = check_deterministic_creative_eligibility(evidence, aid, sid)
+            if not elig.deterministic_pass:
+                constraints.excluded_placements.append(
+                    ExcludedPlacement(
+                        ad_id=aid,
+                        scope_id=sid,
+                        reason=f"Creative eligibility gate ({elig.governing_limit_id}): {elig.deterministic_failure}",
+                    )
+                )
         assessments, candidates = reconcile_case(evidence, constraints)
         auto_pkgs = derive_single_booking_packages(evidence, candidates)
         if auto_pkgs:

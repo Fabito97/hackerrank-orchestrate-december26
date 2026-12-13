@@ -68,7 +68,7 @@ class CreativeInspector:
         start_ms: Optional[int],
         end_ms: Optional[int],
     ) -> str:
-        norm = f"{media_path.strip().lower()}|{question_focus.strip().lower()}|{start_ms}|{end_ms}"
+        norm = f"v3|{media_path.strip().lower()}|{question_focus.strip().lower()}|{start_ms}|{end_ms}"
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
 
     def inspect_asset(
@@ -170,9 +170,12 @@ class CreativeInspector:
             f"Inspection question: {question_focus}"
             f"{window_note}\n\n"
             "Return a concise, factual visual report:\n"
-            "1. Exact observable scenes, objects, and any on-screen text (verbatim).\n"
-            "2. For videos, include exact timestamps (MM:SS–MM:SS) for key shots/text.\n"
-            "3. Direct factual answer to the inspection question (do NOT guess or assume anything not visible)."
+            "1. Exact observable scenes, objects, and any on-screen text (verbatim) ONLY inside the specified time window.\n"
+            "2. For videos, include exact timestamps (MM:SS–MM:SS) for key shots/text. NEVER attribute captions or scenes from earlier/later in the video to the specified window.\n"
+            "3. Direct factual answer to the inspection question (do NOT guess or assume anything not clearly visible).\n"
+            "4. Final line MUST be exactly one of: VERDICT: COMPLIANT, VERDICT: NON_COMPLIANT, or VERDICT: UNCERTAIN.\n"
+            "   - Output VERDICT: NON_COMPLIANT if the required visual cue/text is absent, blurry/unreadable, only appears outside the specified window, OR if the asset/window matches a pattern explicitly rejected by the governing requirement (e.g. side profile, lifestyle shot, solo counter, checkout capture, headline-only).\n"
+            "   - Output VERDICT: COMPLIANT ONLY if every positive requirement is unambiguously visible inside the specified window and no exclusion applies."
         )
 
         input_blocks = [
@@ -187,7 +190,7 @@ class CreativeInspector:
                 interaction = client.interactions.create(
                     model=model,
                     input=input_blocks,
-                    generation_config={"thinking_level": "low"},
+                    generation_config={"thinking_level": "medium"},
                     timeout=timeout_seconds,
                 )
                 usage = getattr(interaction, "usage", None)
@@ -212,12 +215,17 @@ class CreativeInspector:
                     )
                 )
                 obs_text = (getattr(interaction, "output_text", "") or "").strip()
-                obs_payload = {
+                from .eligibility import parse_inspection_verdict
+
+                obs_payload: dict[str, Any] = {
                     "status": "inspected",
                     "question_focus": question_focus,
                     "window_ms": [start_ms, end_ms] if (start_ms is not None or end_ms is not None) else None,
                     "visual_observation": obs_text,
                 }
+                verdict = parse_inspection_verdict(obs_payload)
+                if verdict is not None:
+                    obs_payload["meets_requirement"] = verdict
                 with self._lock:
                     self._cache[ckey] = obs_payload
                     self._save_cache()

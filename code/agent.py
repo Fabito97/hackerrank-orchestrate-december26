@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from google import genai
 
 from allocation import build_plan
-from creative import CreativeInspector
+from creative import CreativeInspector, check_deterministic_creative_eligibility
 from evidence import DatasetStore
 from measurement import reconcile_case
 from models import (
@@ -264,18 +264,40 @@ class AllocationAgent:
             )
             ab_section = f"\nCOMPLETED A/B COMPARISONS (as_of <= {req.as_of.isoformat()}):\n{json.dumps(preloaded_ab, ensure_ascii=False)}\n"
 
-        visual_cue_words = ("footage", "caption", "visible", "side profile", "meal", "table", "opening shot", "frame", "video", "image")
-        needs_visual_approval = any(
-            any(w in (lim.reason or "").lower() for w in visual_cue_words)
-            for lim in evidence.ad_limits
-        )
-        visual_reminder = (
-            "\nMANDATORY VISUAL APPROVAL CHECK: `governing_ad_limit.reason` specifies a visual/creative requirement. "
-            "You MUST call `inspect_creative` on EACH candidate's delivered video window (using its `video_segments` start_ms/end_ms) "
-            "against `governing_ad_limit.reason` BEFORE calling `compute_allocation_plan`, and exclude any ad whose delivered footage does NOT satisfy the signed governing requirement!\n"
-            if needs_visual_approval
-            else ""
-        )
+        visual_required_items: list[str] = []
+        det_disqualified_items: list[str] = []
+        for aid, sid in sorted({(d.ad_id, d.scope_id) for d in evidence.deliveries}):
+            elig = check_deterministic_creative_eligibility(evidence, aid, sid)
+            if not elig.deterministic_pass:
+                det_disqualified_items.append(
+                    f"- {aid}/{sid} ({elig.governing_limit_id}): DISQUALIFIED — {elig.deterministic_failure}"
+                )
+            elif elig.requires_visual_inspection:
+                win_str = (
+                    f" [delivered window {elig.delivered_window_ms[0]}-{elig.delivered_window_ms[1]} ms]"
+                    if elig.delivered_window_ms
+                    else ""
+                )
+                visual_required_items.append(
+                    f"- {aid}/{sid}{win_str} ({elig.governing_limit_id}): {elig.governing_reason}"
+                )
+
+        visual_reminder = ""
+        if det_disqualified_items:
+            visual_reminder += (
+                "\nDETERMINISTIC CREATIVE DISQUALIFICATIONS (automatically excluded before ranking):\n"
+                + "\n".join(det_disqualified_items)
+                + "\n"
+            )
+        if visual_required_items:
+            visual_reminder += (
+                "\nMANDATORY VISUAL APPROVAL CHECK: `governing_ad_limit.reason` specifies a visual/creative requirement. "
+                "You MUST call `inspect_creative` on EACH candidate listed below (within its exact delivered window) "
+                "against its governing requirement BEFORE calling `compute_allocation_plan`, and exclude any ad whose "
+                "delivered media does NOT affirmatively satisfy the signed governing requirement:\n"
+                + "\n".join(visual_required_items)
+                + "\n"
+            )
         price_reminder = (
             "\nMANDATORY TEST PRICING CHECK: The client question specifies test arm/setup prices. "
             "You MUST call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, and `fits_budget` in the `proposed` entry of `comparisons`.\n"
@@ -365,6 +387,10 @@ class AllocationAgent:
 
         # --- Contract Lock: always use deterministic PlanResult for all numeric & budget fields ---
         if toolbox.locked_plan is None:
+            # Enforce deterministic creative exclusions AND withhold spend on uninspected visually-gated placements
+            toolbox._apply_creative_eligibility_gates(
+                toolbox.active_constraints, withhold_uninspected=True
+            )
             toolbox.last_assessments, toolbox.last_candidates = reconcile_case(
                 evidence, toolbox.active_constraints
             )
@@ -503,6 +529,14 @@ class AllocationAgent:
                                 if k in reconciled_pricing:
                                     comp[k] = reconciled_pricing[k]
                             break
+                # Deterministically lock fits_deadline from governing ad_limit schedule when request specifies a result deadline
+                from evaluation.checks import _extract_expected_test_schedule
+                exp_sched = _extract_expected_test_schedule(req, evidence)
+                if exp_sched is not None:
+                    for comp in comps:
+                        if comp.get("status") == "proposed":
+                            comp["fits_deadline"] = bool(exp_sched["fits_deadline"])
+                            break
                 locked_plan.comparisons = comps
 
         # Guarantee every completed ab_test available by as_of has a status="analyzed" entry
@@ -538,39 +572,41 @@ class AllocationAgent:
                 )
             if synthesized:
                 locked_plan.comparisons = synthesized + locked_plan.comparisons
-            if isinstance(parsed.get("extra_evidence_refs"), list):
-                existing_ids = {r.source_id for r in locked_plan.evidence_refs}
-                for item in parsed["extra_evidence_refs"]:
-                    if (
-                        isinstance(item, dict)
-                        and isinstance(item.get("source_id"), str)
-                        and isinstance(item.get("detail"), str)
-                    ):
-                        # Split comma-joined IDs (e.g. "ad-limit_280, ad-limit_281") and validate each record
-                        for raw_sid in item["source_id"].split(","):
-                            sid = raw_sid.strip()
-                            if not sid or sid in existing_ids:
-                                continue
-                            if sid in valid_record_ids:
+
+        # Process model-supplied extra_evidence_refs independent of A/B comparison availability
+        if isinstance(parsed, dict) and isinstance(parsed.get("extra_evidence_refs"), list):
+            existing_ids = {r.source_id for r in locked_plan.evidence_refs}
+            for item in parsed["extra_evidence_refs"]:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("source_id"), str)
+                    and isinstance(item.get("detail"), str)
+                ):
+                    # Split comma-joined IDs (e.g. "ad-limit_280, ad-limit_281") and validate each record
+                    for raw_sid in item["source_id"].split(","):
+                        sid = raw_sid.strip()
+                        if not sid or sid in existing_ids:
+                            continue
+                        if sid in valid_record_ids:
+                            locked_plan.evidence_refs.append(
+                                EvidenceRef(source_id=sid, detail=item["detail"])
+                            )
+                            existing_ids.add(sid)
+                        elif sid.startswith(("delivery_", "ad_", "scope_")):
+                            # Verify external peer/historical reference exists by as_of
+                            ref_kw = {}
+                            if sid.startswith("delivery_"):
+                                ref_kw["delivery_id"] = sid
+                            elif sid.startswith("ad_"):
+                                ref_kw["ad_id"] = sid
+                            else:
+                                ref_kw["scope_id"] = sid
+                            ext = store.get_reference_record(as_of=req.as_of, **ref_kw)
+                            if any(ext.get(k) is not None for k in ("delivery", "ad", "scope")):
                                 locked_plan.evidence_refs.append(
                                     EvidenceRef(source_id=sid, detail=item["detail"])
                                 )
                                 existing_ids.add(sid)
-                            elif sid.startswith(("delivery_", "ad_", "scope_")):
-                                # Verify external peer/historical reference exists by as_of
-                                ref_kw = {}
-                                if sid.startswith("delivery_"):
-                                    ref_kw["delivery_id"] = sid
-                                elif sid.startswith("ad_"):
-                                    ref_kw["ad_id"] = sid
-                                else:
-                                    ref_kw["scope_id"] = sid
-                                ext = store.get_reference_record(as_of=req.as_of, **ref_kw)
-                                if any(ext.get(k) is not None for k in ("delivery", "ad", "scope")):
-                                    locked_plan.evidence_refs.append(
-                                        EvidenceRef(source_id=sid, detail=item["detail"])
-                                    )
-                                    existing_ids.add(sid)
 
         return (
             toolbox.last_assessments,
