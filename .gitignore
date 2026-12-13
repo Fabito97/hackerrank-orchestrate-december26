@@ -1,0 +1,15 @@
+# Virtual environment & secrets
+.venv/
+.env
+.env.*
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Challenge transcripts, traces, and generated submission files (per AGENTS.md)
+log.txt
+output.csv
+*.zip
+code/traces/

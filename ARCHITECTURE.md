@@ -1,88 +1,282 @@
-# Advertising allocation agent architecture
+# Advertising Allocation Agent Architecture
 
-**Proposed architecture · 12 December 2026**
+**Status:** Verified-facts baseline with explicit assumptions  
+**Basis:** [FINDINGS.md](FINDINGS.md)'s **Verification and gaps** section only
 
-We are building a batch application that answers 500 independent marketing requests across 30 campaigns. For each request it recommends which ads to fund, where to run them, how much to spend or hold back, and which creative changes or tests the evidence supports. It produces a recommendation and an evidence trace. A separate evaluator checks both against the original records.
+## 1. Purpose and scope
 
-The [solution design](SOLUTION_DESIGN.md) covers the business rules, tool details, worked examples and delivery plan. The [findings](FINDINGS.md) document what we verified in the dataset.
+Build a reproducible batch application that produces one campaign plan for each of the 500 scored marketing requests. There are 500 distinct `case_id` values across 30 campaigns. Each plan recommends ad placements and allocations under the case objective, budget, eligibility, scope/ad/shared limits, evidence cutoff, and secondary limit.
 
-## System structure
+The system must:
 
-One Python application has two entry points. The recommendation runner processes requests through a shared API. The evaluator runs after generation and reads the saved results. Both have read-only access to the supplied dataset.
+1. Read request and campaign context.
+2. Retrieve dated evidence and creative details.
+3. Reconcile outcomes and rates.
+4. Calculate one of three verified objectives: `cost_per_outcome`, `net_value`, or `max_confirmed_outcomes`.
+5. Produce the exact CSV and JSON contract.
+6. Produce evidence-backed scored traces and independent verdicts.
+
+**ASSUMPTION:** The repository will expose a callable recommendation API shared by sample and scored runs. The executable transport and API signature remain unanswered.
+
+## 2. LLM versus code
+
+| Deterministic code | LLM |
+|---|---|
+| Parse CSV/briefs; filter by `as_of`; join exact identifiers; compute rates and objective values. | Extract hidden requirements from prose questions and report notes. |
+| Reconcile outcome and secondary rows per delivery; classify confirmed/pending/unavailable. | Resolve superseding language, signed exceptions, and success-event/measurement matches. |
+| Enforce operators, confirmed zero, caps, fixed blocks, rounding, and budget reconciliation. | Interpret creative approval, inspect image/video/copy, and judge A/B isolation or comparability. |
+| Serialize and validate output, then independently recompute metrics and allocations. | Write rationale and proposed-test switching rules tied to verified facts. |
+
+When evidence is unresolved and could change authorization, code withholds the affected spend or emits a status that cannot establish a pass. The LLM is not allowed to invent numeric facts or overwrite computed fields.
+
+## 3. Top-to-bottom pipeline
 
 ```mermaid
-flowchart TD
-    R[Request CSV] --> B[Batch runner]
-    B --> C[Recommendation API and case coordinator]
-    C --> A[AI agent]
-    A -->|Targeted evidence requests| T[Evidence and media tools]
-    C -->|Required lookups| T
-    D[(Briefs, SQLite and media)] --> T
-    T -->|Source records and media| A
-    T -->|Dated reports| M[Measurement reconciler]
-    A -->|Client rules and creative findings| P[Allocation engine]
-    M -->|Delivery assessments| P
-    P -->|Rollout and balance via coordinator| A
-    P -->|Selected plan and balance| W[Plan writer and validator]
-    A -->|Comparison findings and advice| W
-    W -->|Validated row| B
-    B --> O[output.csv]
-    C -->|Tool calls, sources and decisions| L[Case traces and usage records]
-    O --> E[Independent evaluator]
-    L --> E
-    D --> E
-    R --> E
-    E --> V[Case verdicts and run reports]
+flowchart TB
+  subgraph AgentLane[Recommendation lane]
+    I[Marketing request + campaign brief] --> R[Request obligation extractor]
+    R --> E[Evidence tools]
+    E --> M[Measurement reconciler]
+    M --> A[Allocation engine]
+    A --> W[Plan writer and serializer]
+  end
+
+  subgraph DataLane[Dataset]
+    D1[CSV + campaign briefs]
+    D2[case scopes, ads, limits]
+    D3[deliveries, outcomes, secondary, A/B, video]
+  end
+
+  D1 --> R
+  D2 --> E
+  D3 --> E
+  W --> O[Root output.csv]
+  W --> T[Scored case trace]
+
+  subgraph EvalLane[Separate evaluator lane]
+    O --> EV[Evidence / reasoning / decision checks]
+    T --> EV
+    D1 --> EV
+    D2 --> EV
+    D3 --> EV
+    EV --> VD[Verdicts + usage report]
+  end
+
+  V[Validation failure] -. fix source, rerun API .-> W
+  EV -. failure .-> V
 ```
 
-## Components and responsibilities
+## 4. Repository layout
 
-| Component | Responsibility | What it passes on |
-|---|---|---|
-| Batch runner | Read each request once, call the recommendation API and check coverage across the run. | One request per call, then the complete set of validated rows for export. |
-| Case coordinator | Fix the case, campaign and evidence cutoff. Enforce required lookups, coordinate follow-ups and record each step. | A case context, tool results and an execution trace. |
-| AI agent | Interpret the full question, brief and signed notes. Identify extra conditions, inspect creative evidence, assess what comparisons support and explain the decision. | Structured requirements, cited observations, proposed tests and client-facing reasoning. |
-| Evidence and media tools | Retrieve scopes, deliveries, ads, limits, reports, experiment arms and relevant portions of images or video. | Source IDs, dates, measurement definitions and exact media references. |
-| Measurement reconciler | Resolve corrections, pending reports and incompatible observations. Calculate metrics from the applicable counts without duplicating spend. | Per-delivery values, statuses, calculations and reasons for excluding records. |
-| Allocation engine | Apply eligibility, creative approvals, financial terms, caps and booking rules. Compare feasible plans under the client's objective and price future tests separately. | Selected placements, dollar amounts, remaining balance and reasons alternatives lost. |
-| Plan writer and validator | Combine computed figures with the agent's explanation. Validate identifiers, citations, budget arithmetic and the [output contract](dataset/output_json.md). | One exportable row per case. |
-| Evaluator and run reporter | Independently review the evidence, reasoning and decision. Aggregate model usage and costs. | One verdict per case and a full-run usage report. |
+```text
+code/
+  main.py                 # Batch runner and recommendation entry point
+  evaluator/main.py       # Independent evidence, reasoning, decision checks
+  evidence/               # Parameterized SQLite readers and cutoff helpers
+  measurement/            # Metric/status calculations
+  allocation/             # Objective and constraint engine
+  models.py               # Pydantic-style contracts
+  writer.py               # CSV/JSON validation and serialization
+  traces.py               # Scored traces and usage accounting
+  evaluator/
+    evaluation.md         # One verdict per scored case
+    usage_report.md       # Final run model/token/cost report
+dataset/                  # Kickoff inputs; leave intact
+SOLUTION_DESIGN.md
+FINDINGS.md
+ARCHITECTURE.md
+output.csv                # Generated by solution, never edited manually
+```
 
-## Communication and request flow
+**ASSUMPTION:** Python is proposed for `code/` because it is the existing executable convention and supports SQLite/CSV/media processing. Exact runtime versions and dependencies are not specified.
 
-Components in the recommendation process exchange structured records through Python function calls. The coordinator owns the case context. The agent requests evidence through named tools, while the coordinator controls which records and dates are available. The evaluator communicates through saved files so it can replay a decision without rerunning the agent.
+## 5. Tech stack and reasons
 
-1. **Establish the request.** The runner calls the API with one request. The coordinator retrieves the brief by `campaign_id` and scopes by `case_id`. The agent extracts the objective, limits and every question the client expects answered.
-2. **Build the evidence set.** Tools follow `scope_id` to deliveries, `ad_id` to creative assets and `delivery_id` to reports and experiment arms. They apply `as_of` before returning historical evidence. References to peers or past campaigns stay separate from fundable options.
-3. **Assess the options.** The reconciler calculates performance. The agent examines the actual copy or media when approval or interpretation depends on it. Each candidate combines an ad and scope with supporting deliveries, applicable terms and any unresolved conditions.
-4. **Select a rollout.** The allocation engine compares supported choices by cost per outcome, total qualifying outcomes or net value. It checks shared constraints across the whole plan and returns the selected amounts and unused budget.
-5. **Complete the advice.** The coordinator gives the selected plan back to the agent. The agent explains the trade-offs and proposes any requested edits or experiments. The engine checks test costs and timing against the remaining balance and relevant deadline. A proposed test leaves today's allocation unchanged.
-6. **Publish and review.** The writer validates each row. The runner exports `output.csv` and saves case traces and usage records. The evaluator reads these artifacts alongside the original inputs.
+- **Python:** direct read-only SQLite/CSV access and clear deterministic/verifier separation. Package/runtime versions are **ASSUMPTION**.
+- **Pydantic:** enforce component schemas and reject invalid IDs, types, nulls and metric statuses. Version is **ASSUMPTION**.
+- **SQLite:** supplied evidence is already relational; use parameterized read-only queries.
+- **Decimal/money helpers:** avoid floating-point allocation/arithmetic errors.
+- **LLM API:** text obligation extraction and creative interpretation; provider/model are **ASSUMPTION**.
+- **Image/video tooling:** inspect relevant media and timestamp windows; library/runtime is **ASSUMPTION**.
+- **Mermaid:** documentation-only pipeline representation.
 
-## Where AI judgment ends
+No separate service, queue or database server is required by the verified facts.
 
-The model handles interpretation and explanation. For example, it can identify whether a required product appears in the delivered video window and cite the timestamp. The coordinator can request another inspection if the observation is unclear. The allocation engine applies the resulting approval, checks the numerical limits and sets the spend. The writer preserves those computed figures.
+## 6. Join chain, cutoff fields, and record rules
 
-If evidence cannot establish a required condition, the plan explains what remains uncertain and withholds affected spending where necessary. A failed query or media decoder triggers a retry or a recorded run failure. It cannot establish that the client lacks evidence.
+Join chain:
 
-## Independent evaluation
+```text
+campaign_id -> campaign brief
+case_id -> case_scopes.scope_id
+scope_id -> delivery_report.scope_id
+ad_id -> ads.ad_id; ads.media_path -> media/
+scope_id + ad_id -> ad_limits
+delivery_id -> outcome_reports delivery_id
+delivery_id -> secondary_reports delivery_id
+delivery_id -> ab_tests.delivery_id -> comparison_id + arm_id
+delivery_id -> video_segment_metrics delivery_id
+```
 
-The evaluator uses the original request, source records, trace and final CSV row to answer three questions.
+Apply the request’s `as_of` to historical evidence. Use these dates/fields as availability rules:
 
-- **Evidence** — Did the agent retrieve the relevant alternatives and cite records available by the cutoff?
-- **Reasoning** — Can the reviewer reproduce the calculations and verify the claims about experiments and creative details?
-- **Decision** — Does the plan satisfy the objective, all applicable limits and every requested deliverable?
+- `delivery_report.delivery_date`
+- `outcome_reports.reported_on` and optional `settles_on`
+- `secondary_reports.reported_on` and optional `settles_on`
+- `ab_tests.reported_on`
+- `video_segment_metrics.reported_on`
+- `ad_limits.effective_on` and `reported_on`
+- `case_scopes` eligibility and cap fields
 
-The evaluator can share file readers and schemas. It independently recomputes critical checks from source data. Ambiguous media or causal claims can receive a separate review. It records failures and their supporting evidence in `evaluation/evaluation.md`. A failed check leads to a solution fix and regeneration through the API. The evaluator never patches the CSV.
+Later `decision_deadline` values do not extend `as_of`.
 
-## Proposed technologies and runtime
+### Rules of record
 
-| Area | Proposal |
+1. Resolve outcome and secondary evidence separately per delivery.
+2. Do not average percentages or add snapshots that revise the same cumulative result.
+3. Pool compatible deliveries only; preserve scope, population and experimental assignment.
+4. Use total spend/total qualifying outcomes for pooled cost.
+5. Use summed numerators/summed denominators for compatible percentages.
+6. A settled report plus denominator can establish confirmed status; pending or missing evidence cannot establish a pass.
+7. Confirmed zero is numeric `0`; cost per zero outcomes is unavailable/null.
+8. Replacement reports outside `as_of` are excluded. Example: case 247 at Aug 27 uses report 2056 (140), not report 2059 (70) reported Aug 28.
+9. A secondary result of `1/100` is 1%; worst-case bounded checks must use the stated cohort and unresolved count.
+
+## 7. Component contracts
+
+Pydantic-style structures (exact names and required fields are implementation choices):
+
+```python
+class RequestContext(BaseModel):
+    case_id: str
+    campaign_id: str
+    as_of: date
+    decision_deadline: date
+    budget_usd: Decimal
+    objective: Literal["cost_per_outcome", "net_value", "max_confirmed_outcomes"]
+    success_event: str
+    secondary_metric: str
+    secondary_operator: Literal["<=", ">="]
+    secondary_limit_pct: Decimal
+
+class DeliveryAssessment(BaseModel):
+    delivery_id: str
+    ad_id: str
+    scope_id: str
+    spend_usd: Decimal
+    qualifying_outcomes: int | None
+    primary_value: Decimal | int | None
+    secondary_value: Decimal | None
+    status: Literal["confirmed", "pending", "unavailable", "partial_window", "projected"]
+    source_ids: list[str]
+
+class Candidate(BaseModel):
+    ad_id: str
+    scope_id: str
+    assessments: list[DeliveryAssessment]
+    allocation_cap_usd: Decimal | None
+    eligible: bool
+    secondary_pass: bool | None
+    unresolved: list[str]
+
+class Plan(BaseModel):
+    case_id: str
+    allocations: list[dict]
+    unallocated_budget_usd: Decimal
+    decision_metrics: list[dict]
+    creative_recommendations: list[dict]
+    comparisons: list[dict]
+    evidence_refs: list[dict]
+    rationale: str
+```
+
+The writer owns the exact output field names and serializers. The LLM may provide text/content ideas but cannot set allocation or metric facts independently of code.
+
+## 8. Allocation and failure behavior
+
+- Compute each objective with code.
+- Remove ineligible scopes, zero-cap options, failed creative approval, and unresolved secondary failures.
+- Rank independently divisible choices for cost or net objectives; reserve objective-specific fixed/block enumeration for packaged cases.
+- Check scope/ad/shared caps across the complete feasible plan.
+- Leave unsupported spend unallocated rather than substituting guessed evidence.
+- On a retrieval or parser failure: fail that case visibly, preserve partial trace, retry once, and rerun rather than emitting a fabricated plan.
+- On a media/visual decode failure: mark the claim unresolved and cite the decode failure in the trace.
+- On a coupled ambiguity: do not fabricate a result; record the open question and withhold affected spend.
+- Stable fallback tie-break is **ASSUMPTION**: lower spend, then ad ID, then scope ID.
+
+## 9. Evaluation design
+
+The evaluator is a separate process that receives the original request, source records, saved trace and generated row.
+
+Checks:
+
+1. **Evidence:** relevant brief/scopes/deliveries/reports available by `as_of`.
+2. **Reasoning:** recalculate primary/secondary values and verify A/B/creative/source claims.
+3. **Decision:** objective, eligibility, budget, scope/ad/shared limits and secondary operator.
+
+Implement one verdict per scored case in `evaluation/evaluation.md`, including pass/fail and relevant evidence. The exact verdict schema is **ASSUMPTION** until organizers specify it.
+
+Milestone test IDs:
+
+- `case_01`: pooling, pending report, sample allocation and 00:03--00:04 creative test.
+- `case_247`: cutoff and replacement snapshot handling.
+- `case_82`: shared $110 cap across ad/scope placements.
+- `case_642`: bounded audit with 0--2% worst case that passes.
+- `case_643`: bounded audit with 1--3% worst case that fails.
+
+## 10. Cost and reproducibility plan
+
+- Record provider, model, call count, input/output tokens, retries, and estimated cost for generation and evaluation.
+- Report per-model totals, overall totals, total cost, and averages per request for the final run that generated `output.csv`.
+- Record the pricing assumptions used; exact list prices and retry accounting are **ASSUMPTION**.
+- Pin dependencies/model configuration in the package and expose one documented rerun command.
+- Cache briefs and immutable evidence lookups; no cache may bypass `as_of`.
+- Run 37 sample cases before 500 scored cases.
+- Never edit generated CSV manually; fix source code and rerun.
+
+## 11. Output validation
+
+Before acceptance:
+
+- Header exactly matches the output contract.
+- Parsed record count is 500 and every scored `case_id` appears once.
+- All `_json` fields are arrays of objects; pending values are JSON `null`; confirmed zero is numeric `0`.
+- `unallocated_budget_usd = budget_usd - sum(rollout allocations)`.
+- Allocation IDs exist in the applicable campaign/evidence context.
+- Secondary `operator`, `limit`, `meets_limit`, and status agree with source evidence.
+- Evidence references identify the source records supporting material claims.
+- Write UTF-8, LF line endings, compact single-line JSON cells.
+- Re-run the API from kickoff inputs; output must be reproducible.
+
+## 12. Milestones
+
+1. **Contract and data baseline:** CSV/SQLite readers, exact header, Pydantic contracts, cutoff helpers.
+2. **Evidence retrieval:** sample `case_01`; verify delivery-level joins and pending states.
+3. **Measurement reconciler:** cases `247`, `642`, `643`; replacements and bounded audits.
+4. **Constraint engine:** case `82`; shared and placement-specific limits.
+5. **LLM obligation/creative layer:** extract prose-only rules; test media/A/B cases only after deterministic tests pass.
+6. **Allocation and writer:** objective ranking, coupled package enumeration, exact CSV serialization.
+7. **Independent evaluator:** evidence/reasoning/decision checks and 37-sample regression.
+8. **Full run:** process all 500; regenerate output and reports.
+9. **Packaging:** `code.zip`, scored traces, usage/evaluation reports, and chat trace archives.
+
+## 13. Open questions and owners
+
+| Question | Owner |
 |---|---|
-| Execution | Python CLI under `code/`, with `main.py` for generation and `evaluation/main.py` for review. Start with sequential cases in one process per stage. |
-| Interface | A callable recommendation API shared by sample and scored runs. The [submission guide](SUBMISSION.md) requires API generation but leaves transport unspecified. Confirm whether HTTP is needed. |
-| Storage and calculations | Read-only SQLite, Markdown briefs, CSV inputs, JSON records and decimal arithmetic for money. Keep per-case traces on disk. |
-| AI and media | A model supporting structured responses and visual inspection, with local frame extraction for exact video intervals. Provider, model, media dependencies and cost limits remain open. |
-| Operations | Cache reusable briefs and media observations by asset and interval. Keep decisions case-specific. Measure calls, tokens, latency and cost in a pilot before adding concurrency. Report usage in `evaluation/usage_report.md`. |
-
-The first version needs no separate database server, message queue or independently deployed services. The supplied files already provide direct record identifiers, and the challenge asks for a reproducible batch run.
+| API entry point, transport, signature, environment, and timeout | Challenge organizers |
+| Authoritative rerun command and output source | Challenge organizers |
+| Missing/zero secondary denominator behavior | Challenge organizers |
+| Superseding snapshot precedence without explicit prose authority | Challenge organizers |
+| Whether partial allocations are preferred to withholding pending capacity | Challenge organizers |
+| Shared-cap versus placement-cap interaction | Challenge organizers |
+| Net-value incentive timing and rounding | Challenge organizers |
+| Forecast block rounding and per-block/per-plan pooling | Challenge organizers |
+| Cost-pooling rules across multiple deliveries | Challenge organizers |
+| Peer benchmark and A/B-credit thresholds | Challenge organizers |
+| Creative visual-approval threshold | Challenge organizers |
+| Verdict schema/pass threshold and free-text scoring | Challenge organizers |
+| Approved model/provider and reproducibility policy | Challenge organizers |
+| Cost-price source and which calls count | Challenge organizers |
+| Python version, API transport, model/provider, dependency versions | Participant, as implementation assumption |
+| Copilot SDK trace export path/format | Participant plus tool provider |
