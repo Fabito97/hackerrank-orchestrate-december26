@@ -1,5 +1,40 @@
 # Implementation Audit Findings
 
+## Final implementation review, 2026-12-13
+
+**Verdict for commit 06b09e5: partial remediation.** This section supersedes the earlier baseline below. The saved output combines 437 legacy traces and 63 tagged `final_v2`. I reran the deterministic evaluator locally, without model calls. All 500 rows passed. This verifies the reported result for the saved rows. It does not establish how the revised generator performs on the 437 legacy cases.
+
+### Confirmed improvements
+
+- All 500 unique scored IDs match. All 571 allocations and the other CSV fields match the saved plans after CSV serialization. The existing code ZIP passes integrity testing and matches the local Python files, reports, 500 scored traces and usage ledger.
+- The deterministic recommendation API reproduced all ten correct single bookings. The original four negative tests now fail as intended. All 30 explicit follow-up requests have a proposed entry. Case_71 now funds ad_200 and its trace describes forward-facing running and the training caption.
+- The reconciler excludes future-only limits, and the generator separates governing and superseded rows. Source-ID filtering and literal null handling improved. The earlier 27 warnings no longer appear.
+
+### High priority issues in the saved results
+
+1. **Four completed comparisons are missing from the comparison field.** Matching 96 distinct case/comparison pairs available by cutoff to analyzed entries found omissions for `ab-test_71`, `ab-test_93`, `ab-test_126` and `ab-test_241`. Each corresponding case contains only a proposal. Some results appear in prose. Preserve both entries and verify both arms, changed element, controls, primary and secondary movement and the rollout consequence. The correction path in `code/agent.py` replaces the parsed response without validating that prior content survived.
+2. **Case_126 attributes footage outside the delivered window to the winning edit.** The rationale cites 6-14 seconds for ad_199. Delivery_2015 covers 0-5.200 seconds (video-segment_546 through 548). The trace asks about the master without supplying window bounds. The opening cue may still support this allocation. Restrict claims to each delivered window and recheck the signed requirements in ad-limit_807/808. This review compared records and traces without independently viewing the media.
+3. **Usage attribution is unresolved.** The reported 1,315 calls and 6,301,146 tokens include 165 untagged calls (825,978 tokens) for cases with replacement traces. Matching ledger rows to the saved trace's case and run tag yields 1,150 calls and 5,475,168 tokens. This is a diagnostic estimate because legacy rows lack attempt IDs. Preserve the gross totals, identify superseded work separately and reconcile retries before certifying final cost. Filtering to final_v2 alone drops 437 cases. The evaluator CLI lacks a run-ID option and hardcodes the reproduction flags in `code/evaluation/main.py`.
+
+### Residual evaluator failures reproduced in memory
+
+Each change below independently received PASS with the original traces. None was written to the CSV.
+
+| Case | Accepted mutation | Required check |
+|---|---|---|
+| 36 | Fund ad_11 instead of higher-value ad_09, or withhold the full $125 | Independently verify the objective and signed contributions. |
+| 71 | Switch the allocation to explicitly excluded ad_201 | Verify governing creative eligibility and exclusions for every funded pair. |
+| 50 | Remove comparisons, or change the estimate to $1 and deadline flag to false | Read ad-limit_10. Two $22 arms plus $6 cost $50. January 28 plus one delivery day and two review days reaches January 31. |
+| 63 | Fund $130.99 and leave $14.01 | Compare integer cents exactly against ad-limit_707 ($131). |
+
+`code/evaluation/checks.py:249-256,426-512` still trusts trace constraints and shares reconciliation. Ordinary objectives lack independent optimization. Package enumeration uses trace legs and omits some feasibility checks when ranking alternatives. The comparison validator at lines 194-230 checks internal consistency without reconstructing prices and timing. Add the above tests alongside the original four. Independently reconstruct eligibility, exclusions, caps, audits and safety rules before scoring.
+
+### Operational recommendations under the free-tier constraint
+
+Keep the existing evidence. Harden and rerun local checks first. Regenerate only affected cases through the API when quota permits and reconcile the final per-case usage manifest. Avoid editing the CSV. The fingerprint in `code/traces.py` omits database and media identity and depends on a manual pipeline version. Default resume will miss 437 legacy checkpoints. Avoid an unbounded resume. The transcript archives remain outstanding before submission.
+
+---
+
 **Audit date:** 2026-12-13
 
 ## Scope

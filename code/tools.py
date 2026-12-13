@@ -482,6 +482,14 @@ class CaseToolbox:
                 ad = AdRecord(**ref["ad"])
         ad_del_ids = {d.delivery_id for d in self.evidence.deliveries if d.ad_id == ad_id}
         ad_segs = [s for s in self.evidence.video_segments if s.delivery_id in ad_del_ids]
+        # Clamp inspection to the exact delivered video window when video_segments exist
+        if ad_segs:
+            del_start = min(s.segment_start_ms for s in ad_segs)
+            del_end = max(s.segment_end_ms for s in ad_segs)
+            if start_ms is None:
+                start_ms = del_start
+            if end_ms is None:
+                end_ms = del_end
         inspector = self.creative_inspector or CreativeInspector(self.store.dataset_dir)
         if self.get_client_fn is None:
             return {"status": "unavailable", "error": "No LLM client configured for visual inspection."}

@@ -379,8 +379,12 @@ class AllocationAgent:
         locked_plan = toolbox.locked_plan
         parsed = extract_json_object(final_text)
 
-        # If the request explicitly asks for a follow-up proposal and the model omitted a valid proposed comparison, retry once!
-        needs_followup = "propose one follow-up" in req.question.lower()
+        # If the request explicitly asks for a follow-up or priced test and the model omitted a valid proposed comparison, retry once!
+        combined_pt_all = (req.question + "\n" + "\n".join((lim.reason or "") for lim in evidence.ad_limits)).lower()
+        needs_followup = (
+            "propose one follow-up" in req.question.lower()
+            or bool(re.search(r"\$\d+(?:\.\d+)?\s*(?:per arm|for each arm|each arm|per variant)", combined_pt_all))
+        )
         def _has_valid_proposed(p_obj: Optional[dict[str, Any]]) -> bool:
             if not p_obj or not isinstance(p_obj.get("comparisons"), list):
                 return False
@@ -401,21 +405,34 @@ class AllocationAgent:
             return False
 
         if needs_followup and not _has_valid_proposed(parsed):
+            prior_analyzed = [
+                c
+                for c in (parsed.get("comparisons", []) if isinstance(parsed, dict) else [])
+                if isinstance(c, dict) and c.get("status") == "analyzed"
+            ]
             correction = self._call_interaction(
                 case_id=req.case_id,
                 stage="agent_followup_correction",
                 input_payload=(
                     "Your JSON response omitted a complete `status: \"proposed\"` entry in `comparisons` "
                     "even though the client explicitly asked to propose one follow-up test. "
-                    "Return the complete JSON object again, adding a `status: \"proposed\"` comparison with "
-                    "`comparison_id: null`, `arms` (list of 2 strings), `varied` (list of strings), "
-                    "`held_fixed` (list of strings), `decision_rule` (covering both primary and secondary metrics), "
-                    "and pricing/timing fields if specified in the request."
+                    "Return the complete JSON object again, PRESERVING any `status: \"analyzed\"` entries AND adding "
+                    "a `status: \"proposed\"` comparison with `comparison_id: null`, `arms` (list of 2 strings), "
+                    "`varied` (list of strings), `held_fixed` (list of strings), `decision_rule` "
+                    "(covering both primary and secondary metrics), and pricing/timing fields if specified."
                 ),
                 previous_interaction_id=interaction.id,
             )
             retry_parsed = extract_json_object(getattr(correction, "output_text", "") or "")
             if retry_parsed:
+                # Preserve any prior analyzed entries that the retry might have omitted
+                if prior_analyzed:
+                    retry_comps = retry_parsed.get("comparisons") if isinstance(retry_parsed.get("comparisons"), list) else []
+                    existing_ab_ids = {
+                        c.get("comparison_id") for c in retry_comps if isinstance(c, dict) and c.get("status") == "analyzed"
+                    }
+                    merged_comps = [c for c in prior_analyzed if c.get("comparison_id") not in existing_ab_ids] + retry_comps
+                    retry_parsed["comparisons"] = merged_comps
                 parsed = retry_parsed
 
         # Build exact valid record ID set for record-level citation validation (not prefix-only!)
@@ -457,10 +474,15 @@ class AllocationAgent:
                     reconciled_pricing["fits_budget"] = est_cost <= locked_avail
                 else:
                     reconciled_pricing = None
-                    m_arm = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:per arm|each arm|a arm)", req.question.lower())
+                    combined_pt = (req.question + "\n" + "\n".join((lim.reason or "") for lim in evidence.ad_limits)).lower()
+                    m_arm = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:per arm|for each arm|each arm|per variant|a arm)", combined_pt)
+                    if not m_arm:
+                        m_arm = re.search(r"two\s+\$(\d+(?:\.\d+)?)\s*arms?", combined_pt)
                     if m_arm:
                         arm_c = float(m_arm.group(1))
-                        m_fee = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:setup|one-time|fee)", req.question.lower())
+                        m_fee = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:setup|one-time|fee|creative|production|once)", combined_pt)
+                        if not m_fee:
+                            m_fee = re.search(r"(?:setup|fee|readout setup)\s+(?:is|of)\s+\$(\d+(?:\.\d+)?)", combined_pt)
                         fee_c = float(m_fee.group(1)) if m_fee else 0.0
                         est_cost = round(2.0 * arm_c + fee_c, 2)
                         locked_avail = float(locked_plan.unallocated_budget_usd)
@@ -482,6 +504,40 @@ class AllocationAgent:
                                     comp[k] = reconciled_pricing[k]
                             break
                 locked_plan.comparisons = comps
+
+        # Guarantee every completed ab_test available by as_of has a status="analyzed" entry
+        if evidence.ab_tests:
+            ab_data = toolbox.get_ab_comparisons({}).get("comparisons", [])
+            present_ab = {
+                c.get("comparison_id")
+                for c in locked_plan.comparisons
+                if isinstance(c, dict) and c.get("status") == "analyzed"
+            }
+            synthesized: list[dict[str, Any]] = []
+            for comp in ab_data:
+                cid = comp["comparison_id"]
+                if cid in present_ab:
+                    continue
+                arms = comp.get("arms", [])
+                arm_labels = [f"{a['arm_id']} ({a['ad_id']})" for a in arms]
+                varied_vals = sorted({str(a["changed_element"]) for a in arms if a.get("changed_element")}) or ["creative variant"]
+                fixed_vals = sorted({str(a["held_fixed"]) for a in arms if a.get("held_fixed")}) or ["audience, placement, offer"]
+                arm_summaries = "; ".join(
+                    f"{a['arm_id']} ({a['ad_id']}): spend ${a['spend_usd']}, outcomes={a['qualifying_outcomes']}, secondary={a['secondary_rate_pct']}% ({a['secondary_status']})"
+                    for a in arms
+                )
+                synthesized.append(
+                    {
+                        "status": "analyzed",
+                        "comparison_id": cid,
+                        "arms": arm_labels,
+                        "varied": varied_vals,
+                        "held_fixed": fixed_vals,
+                        "finding": arm_summaries,
+                    }
+                )
+            if synthesized:
+                locked_plan.comparisons = synthesized + locked_plan.comparisons
             if isinstance(parsed.get("extra_evidence_refs"), list):
                 existing_ids = {r.source_id for r in locked_plan.evidence_refs}
                 for item in parsed["extra_evidence_refs"]:

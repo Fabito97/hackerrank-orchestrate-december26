@@ -173,7 +173,7 @@ def _independent_single_booking_check(
         return failures
 
     expected_quote, chosen_proj = feasible_quotes[chosen_pair]
-    if abs(chosen_amt - expected_quote) > Decimal("0.01"):
+    if chosen_amt != expected_quote:
         failures.append(
             f"Single-booking quote amount mismatch for {chosen_pair}: funded ${chosen_amt}, signed quote is ${expected_quote}"
         )
@@ -191,7 +191,29 @@ def _independent_single_booking_check(
     return failures
 
 
-def _validate_proposed_comparison(comp: dict[str, Any], unalloc_dec: Decimal, question: str) -> list[str]:
+def _extract_expected_test_cost(combined_text: str) -> Optional[Decimal]:
+    low = combined_text.lower()
+    m_arm = re.search(
+        r"\$(\d+(?:\.\d+)?)\s*(?:per arm|for each arm|each arm|per variant|a arm)",
+        low,
+    )
+    if not m_arm:
+        m_arm = re.search(r"two\s+\$(\d+(?:\.\d+)?)\s*arms?", low)
+    if not m_arm:
+        return None
+    arm_c = Decimal(m_arm.group(1))
+    m_fee = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:setup|one-time|fee|creative|production|once)", low)
+    if not m_fee:
+        m_fee = re.search(r"(?:setup|fee|readout setup)\s+(?:is|of)\s+\$(\d+(?:\.\d+)?)", low)
+    fee_c = Decimal(m_fee.group(1)) if m_fee else Decimal("0")
+    return Decimal("2") * arm_c + fee_c
+
+
+def _validate_proposed_comparison(
+    comp: dict[str, Any],
+    unalloc_dec: Decimal,
+    combined_pricing_text: str,
+) -> list[str]:
     errs: list[str] = []
     arms = comp.get("arms")
     varied = comp.get("varied")
@@ -207,17 +229,19 @@ def _validate_proposed_comparison(comp: dict[str, Any], unalloc_dec: Decimal, qu
     if not isinstance(rule, str) or not rule.strip():
         errs.append("Proposed comparison missing decision_rule")
 
-    # If the question quotes explicit arm/setup prices, verify pricing fields exist and reconcile
-    q_low = question.lower()
-    has_price_in_q = bool(re.search(r"\$\d+(?:\.\d+)?\s*(?:per arm|each|setup|fee)", q_low))
-    if has_price_in_q:
+    exp_cost = _extract_expected_test_cost(combined_pricing_text)
+    if exp_cost is not None:
         if "estimated_cost_usd" not in comp or "available_for_test_usd" not in comp or "fits_budget" not in comp:
-            errs.append("Request gives test prices but proposed comparison omits estimated_cost_usd/available_for_test_usd/fits_budget")
+            errs.append("Request/limits give test prices but proposed comparison omits estimated_cost_usd/available_for_test_usd/fits_budget")
 
     if "estimated_cost_usd" in comp and "available_for_test_usd" in comp:
         try:
             est_c = Decimal(str(comp["estimated_cost_usd"]))
             avail_c = Decimal(str(comp["available_for_test_usd"]))
+            if exp_cost is not None and abs(est_c - exp_cost) > Decimal("0.01"):
+                errs.append(
+                    f"Proposed test estimated_cost_usd ({est_c}) != independently computed cost ({exp_cost})"
+                )
             if abs(avail_c - unalloc_dec) > Decimal("0.01"):
                 errs.append(
                     f"Proposed test available_for_test_usd ({avail_c}) != unallocated_budget_usd ({unalloc_dec})"
@@ -359,19 +383,33 @@ def evaluate_case_deterministic(
     except Exception:  # noqa: BLE001
         unalloc_dec = Decimal("-1")
 
+    combined_pricing_text = request.question + "\n" + "\n".join(
+        (lim.reason or "") for lim in evidence.ad_limits
+    )
     has_proposed = False
+    present_analyzed: set[str] = set()
     for comp in comparisons:
         st = comp.get("status")
         cid_ref = comp.get("comparison_id")
         if st == "analyzed":
+            if cid_ref:
+                present_analyzed.add(str(cid_ref))
             if cid_ref and cid_ref not in valid_comp_ids:
                 rs_failures.append(f"Analyzed comparison_id {cid_ref} not found in ab_tests <= as_of")
         elif st == "proposed":
             has_proposed = True
-            rs_failures.extend(_validate_proposed_comparison(comp, unalloc_dec, request.question))
+            rs_failures.extend(_validate_proposed_comparison(comp, unalloc_dec, combined_pricing_text))
 
-    if "propose one follow-up" in request.question.lower() and not has_proposed:
-        rs_failures.append("Request explicitly asks to 'Propose one follow-up' but comparisons_json has no proposed entry")
+    for ab_cid in sorted(valid_comp_ids):
+        if ab_cid not in present_analyzed:
+            rs_failures.append(f"Completed comparison {ab_cid} available by as_of is missing from comparisons_json")
+
+    needs_proposed = (
+        "propose one follow-up" in request.question.lower()
+        or _extract_expected_test_cost(combined_pricing_text) is not None
+    )
+    if needs_proposed and not has_proposed:
+        rs_failures.append("Request asks for a follow-up/priced test but comparisons_json has no proposed entry")
 
     for rec in creative_recs:
         aid = rec.get("ad_variant_id")
@@ -423,15 +461,22 @@ def evaluate_case_deterministic(
         cand = cand_map.get((aid, sid))
         if cand is None:
             dc_failures.append(f"Funded pair ({aid}, {sid}) has no delivery evidence in {request.case_id}")
-        elif not constraints.fixed_packages or is_single_booking:
-            if cand.meets_secondary_limit is not True:
-                dc_failures.append(
-                    f"Funded {aid}/{sid} without passing secondary limit (meets_limit={cand.meets_secondary_limit}, status={cand.secondary_status})"
-                )
-            if cand.ad_limit_max_spend_usd is not None and pair_amt > cand.ad_limit_max_spend_usd:
-                dc_failures.append(
-                    f"Funded {aid}/{sid} (${pair_amt}) exceeds ad_limit (${cand.ad_limit_max_spend_usd})"
-                )
+        else:
+            # Fail immediately if this placement was explicitly excluded (e.g. creative disapproval on case_71)
+            for ex in constraints.excluded_placements:
+                if ex.ad_id == aid and (ex.scope_id is None or ex.scope_id == sid):
+                    dc_failures.append(
+                        f"Funded explicitly excluded placement ({aid}, {sid}): {ex.reason}"
+                    )
+            if not constraints.fixed_packages or is_single_booking:
+                if cand.meets_secondary_limit is not True:
+                    dc_failures.append(
+                        f"Funded {aid}/{sid} without passing secondary limit (meets_limit={cand.meets_secondary_limit}, status={cand.secondary_status})"
+                    )
+                if cand.ad_limit_max_spend_usd is not None and pair_amt > cand.ad_limit_max_spend_usd:
+                    dc_failures.append(
+                        f"Funded {aid}/{sid} (${pair_amt}) exceeds ad_limit (${cand.ad_limit_max_spend_usd})"
+                    )
 
     # Budget reconciliation
     expected_unalloc = request.budget_usd - total_alloc
@@ -461,6 +506,82 @@ def evaluate_case_deterministic(
 
     # Standalone single-booking objective & exact-quote verification
     dc_failures.extend(_independent_single_booking_check(evidence, candidates, spend_by_pair))
+
+    # Standalone divisible-case objective optimality check (does NOT call build_plan)
+    if not constraints.fixed_packages and not is_single_booking:
+        fundable = [
+            c
+            for c in candidates
+            if c.fundable
+            and c.primary_value is not None
+            and (request.objective != "net_value" or c.primary_value > Decimal("0"))
+        ]
+        if fundable and not spend_by_pair:
+            dc_failures.append(
+                f"Withheld full budget (${request.budget_usd}) despite {len(fundable)} fundable option(s)"
+            )
+        elif fundable and spend_by_pair:
+            def _opt_key(c: Candidate) -> Decimal:
+                assert c.primary_value is not None
+                if request.objective == "cost_per_outcome":
+                    return -c.primary_value  # higher is better -> lower cost
+                if request.objective == "net_value":
+                    return c.net_value_per_dollar if c.net_value_per_dollar is not None else c.primary_value
+                return c.primary_value
+
+            # Compute independent greedy optimum spend & objective score
+            sc_rem: dict[str, Optional[Decimal]] = {s.scope_id: s.max_spend_usd for s in evidence.scopes}
+            sh_rem = [r.max_spend_usd for r in constraints.shared_caps]
+            rem_b = request.budget_usd
+            opt_pairs: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+            for c in sorted(fundable, key=_opt_key, reverse=True):
+                if rem_b <= Decimal("0"):
+                    break
+                lims = [rem_b]
+                if sc_rem.get(c.scope_id) is not None:
+                    lims.append(sc_rem[c.scope_id])  # type: ignore[arg-type]
+                if c.ad_limit_max_spend_usd is not None:
+                    lims.append(c.ad_limit_max_spend_usd)
+                m_sh = [
+                    i
+                    for i, r in enumerate(constraints.shared_caps)
+                    if ((not r.ad_ids) or (c.ad_id in r.ad_ids))
+                    and ((not r.scope_ids) or (c.scope_id in r.scope_ids))
+                ]
+                for i in m_sh:
+                    lims.append(sh_rem[i])
+                a = min(lims)
+                if a <= Decimal("0"):
+                    continue
+                opt_pairs[(c.ad_id, c.scope_id)] += a
+                rem_b -= a
+                if sc_rem.get(c.scope_id) is not None:
+                    sc_rem[c.scope_id] = sc_rem[c.scope_id] - a  # type: ignore[operator]
+                for i in m_sh:
+                    sh_rem[i] -= a
+                if constraints.max_single_block_only:
+                    break
+
+            def _plan_obj_score(pairs: dict[tuple[str, str], Decimal]) -> Decimal:
+                score = Decimal("0")
+                for p, amt in pairs.items():
+                    c = cand_map.get(p)
+                    if c and c.primary_value is not None:
+                        if request.objective == "cost_per_outcome" and c.primary_value > 0:
+                            score += amt / c.primary_value  # expected outcomes per dollar
+                        elif request.objective == "net_value":
+                            eff = c.net_value_per_dollar if c.net_value_per_dollar is not None else Decimal("0")
+                            score += amt * eff
+                        else:
+                            score += c.primary_value
+                return score
+
+            opt_score = _plan_obj_score(opt_pairs)
+            got_score = _plan_obj_score(spend_by_pair)
+            if opt_score > Decimal("0") and got_score + Decimal("0.01") < opt_score:
+                dc_failures.append(
+                    f"Suboptimal {request.objective} allocation: score {got_score:.2f} < independent optimum {opt_score:.2f}"
+                )
 
     # Standalone check for trace-reported fixed packages (non-single-booking, e.g. case_293):
     # Verify exact sum of chosen non-conflicting package legs and combined secondary rate

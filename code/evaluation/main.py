@@ -92,9 +92,30 @@ def write_usage_report_md(
     num_requests: int,
     rerun_command: str,
     run_id: Optional[str] = None,
+    trace_dir: Optional[Path] = None,
 ) -> None:
-    """Aggregate token and cost metrics from usage.jsonl into evaluation/usage_report.md."""
+    """Aggregate token and cost metrics from usage.jsonl into evaluation/usage_report.md,
+    distinguishing final-plan attributed calls from superseded re-run work."""
+    # Map each saved trace's case_id -> run_id (None for legacy untagged traces)
+    saved_trace_run: dict[str, Optional[str]] = {}
+    if trace_dir is not None and trace_dir.exists():
+        for p in trace_dir.glob("case_*.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                cid = (d.get("request") or {}).get("case_id")
+                if cid:
+                    saved_trace_run[str(cid)] = d.get("run_id")
+            except Exception:  # noqa: BLE001
+                continue
+
     records: list[dict[str, Any]] = []
+    superseded_calls = 0
+    superseded_tokens = 0
+    superseded_cost = 0.0
+    gross_calls = 0
+    gross_tokens = 0
+    gross_cost = 0.0
+
     for p in usage_jsonl_paths:
         if p.exists():
             for line in p.read_text(encoding="utf-8").splitlines():
@@ -102,8 +123,28 @@ def write_usage_report_md(
                 if line:
                     try:
                         rec = json.loads(line)
-                        if run_id and rec.get("run_id") != run_id:
-                            continue
+                        gross_calls += 1
+                        gross_tokens += int(rec.get("total_tokens", 0) or 0)
+                        gross_cost += float(rec.get("estimated_cost_usd", 0.0) or 0.0)
+
+                        if run_id:
+                            if rec.get("run_id") != run_id:
+                                superseded_calls += 1
+                                superseded_tokens += int(rec.get("total_tokens", 0) or 0)
+                                superseded_cost += float(rec.get("estimated_cost_usd", 0.0) or 0.0)
+                                continue
+                        elif saved_trace_run:
+                            cid = str(rec.get("case_id", ""))
+                            t_rid = saved_trace_run.get(cid)
+                            r_rid = rec.get("run_id")
+                            matched = (t_rid is None and r_rid in (None, "default")) or (
+                                t_rid is not None and r_rid == t_rid
+                            )
+                            if not matched:
+                                superseded_calls += 1
+                                superseded_tokens += int(rec.get("total_tokens", 0) or 0)
+                                superseded_cost += float(rec.get("estimated_cost_usd", 0.0) or 0.0)
+                                continue
                         records.append(rec)
                     except json.JSONDecodeError:
                         continue
@@ -163,7 +204,9 @@ def write_usage_report_md(
         f"- **Requests in Run:** {num_requests}",
         f"- **Total Model Calls:** {tot_calls} (retries: {tot_ret})",
         f"- **Total Tokens:** {tot_tok:,} (avg **{tot_tok / denom:,.1f}** tokens/request)",
-        f"- **Estimated Total Cost:** **${tot_cost:.4f}** (avg **${tot_cost / denom:.6f}**/request)",
+        f"- **Estimated Total Cost (Final-Plan Attributed):** **${tot_cost:.4f}** (avg **${tot_cost / denom:.6f}**/request)",
+        f"- **Superseded / Re-run Work (Excluded Above):** {superseded_calls} calls, {superseded_tokens:,} tokens, ${superseded_cost:.4f}",
+        f"- **Gross Ledger Totals (All Attempts):** {gross_calls} calls, {gross_tokens:,} tokens, ${gross_cost:.4f}",
         f"- **Reproduce Command:** `{rerun_command}`",
         "",
         "## Per-Model Breakdown & Overall Totals",
@@ -315,6 +358,7 @@ def run_evaluation(
             f"--trace-dir {trace_dir or 'code/traces'} --workers 3 --resume"
         ),
         run_id=run_id,
+        trace_dir=t_dir,
     )
     return verdicts
 
@@ -330,6 +374,7 @@ def main() -> None:
     parser.add_argument("--cases", default=None)
     parser.add_argument("--llm-review", action="store_true", help="Enable independent Gemini qualitative audit.")
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--run-id", default=None, help="Optional run_id filter for usage_report.md")
     args = parser.parse_args()
 
     selected = (
@@ -347,6 +392,7 @@ def main() -> None:
         case_ids=selected,
         llm_review=args.llm_review,
         model=args.model,
+        run_id=args.run_id,
     )
     pass_n = sum(1 for v in verdicts if v.verdict == "PASS")
     rev_n = sum(1 for v in verdicts if v.verdict == "NEEDS_REVIEW")
