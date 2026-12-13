@@ -52,8 +52,10 @@ def verify_source_ids(
     if evidence.brief_path:
         valid_ids.add(evidence.brief_path)
         valid_ids.add(Path(evidence.brief_path).name)
+        valid_ids.add(f"campaign_briefs/{Path(evidence.brief_path).name}")
     valid_ids.update(s.scope_id for s in evidence.scopes)
     valid_ids.update(evidence.ads.keys())
+    valid_ids.update(ad.media_path for ad in evidence.ads.values() if ad.media_path)
     valid_ids.update(lim.limit_id for lim in evidence.ad_limits)
     valid_ids.update(d.delivery_id for d in evidence.deliveries)
     valid_ids.update(o.report_id for o in evidence.outcome_reports)

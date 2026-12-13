@@ -353,9 +353,14 @@ class AllocationAgent:
             if isinstance(parsed.get("rationale"), str) and parsed["rationale"].strip():
                 locked_plan.rationale = parsed["rationale"].strip()
             if isinstance(parsed.get("creative_recommendations"), list):
-                locked_plan.creative_recommendations = [
-                    x for x in parsed["creative_recommendations"] if isinstance(x, dict)
-                ]
+                cleaned_recs = []
+                for x in parsed["creative_recommendations"]:
+                    if isinstance(x, dict):
+                        rec = dict(x)
+                        if isinstance(rec.get("ad_variant_id"), str) and rec["ad_variant_id"].strip().lower() in ("null", "none", ""):
+                            rec["ad_variant_id"] = None
+                        cleaned_recs.append(rec)
+                locked_plan.creative_recommendations = cleaned_recs
             if isinstance(parsed.get("comparisons"), list):
                 comps = [x for x in parsed["comparisons"] if isinstance(x, dict)]
                 if toolbox.last_test_pricing:
@@ -373,17 +378,23 @@ class AllocationAgent:
                 locked_plan.comparisons = comps
             if isinstance(parsed.get("extra_evidence_refs"), list):
                 existing_ids = {r.source_id for r in locked_plan.evidence_refs}
+                valid_prefixes = (
+                    "case_", "campaign_", "scope_", "ad_", "ad-limit_", "delivery_",
+                    "outcome-report_", "secondary-report_", "ab-test_", "arm_",
+                    "video-segment_", "media/", "dataset/",
+                )
                 for item in parsed["extra_evidence_refs"]:
                     if (
                         isinstance(item, dict)
                         and isinstance(item.get("source_id"), str)
                         and isinstance(item.get("detail"), str)
-                        and item["source_id"] not in existing_ids
                     ):
-                        locked_plan.evidence_refs.append(
-                            EvidenceRef(source_id=item["source_id"], detail=item["detail"])
-                        )
-                        existing_ids.add(item["source_id"])
+                        sid = item["source_id"].strip()
+                        if sid and sid not in existing_ids and sid.startswith(valid_prefixes):
+                            locked_plan.evidence_refs.append(
+                                EvidenceRef(source_id=sid, detail=item["detail"])
+                            )
+                            existing_ids.add(sid)
 
         return (
             toolbox.last_assessments,
