@@ -438,3 +438,40 @@ class DatasetStore:
             video_segments=video_segments,
             excluded_records=excluded,
         )
+
+    def get_reference_record(
+        self,
+        as_of: date,
+        delivery_id: Optional[str] = None,
+        ad_id: Optional[str] = None,
+        scope_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Look up an explicitly named peer or historical record, strictly filtered by as_of."""
+        result: dict[str, Any] = {"as_of": as_of.isoformat()}
+        if delivery_id:
+            rows = self._query(
+                "delivery_report",
+                "SELECT * FROM delivery_report WHERE delivery_id = ? AND delivery_date <= ?",
+                (delivery_id, as_of.isoformat()),
+            )
+            result["delivery"] = rows[0] if rows else None
+            if rows:
+                ad_id = ad_id or rows[0]["ad_id"]
+                scope_id = scope_id or rows[0]["scope_id"]
+                result["outcome_reports"] = self._query(
+                    "outcome_reports",
+                    "SELECT * FROM outcome_reports WHERE delivery_id = ? AND reported_on <= ? ORDER BY reported_on, report_id",
+                    (delivery_id, as_of.isoformat()),
+                )
+                result["secondary_reports"] = self._query(
+                    "secondary_reports",
+                    "SELECT * FROM secondary_reports WHERE delivery_id = ? AND reported_on <= ? ORDER BY reported_on, report_id",
+                    (delivery_id, as_of.isoformat()),
+                )
+        if ad_id:
+            rows = self._query("ads", "SELECT * FROM ads WHERE ad_id = ?", (ad_id,))
+            result["ad"] = rows[0] if rows else None
+        if scope_id:
+            rows = self._query("case_scopes", "SELECT * FROM case_scopes WHERE scope_id = ?", (scope_id,))
+            result["scope"] = rows[0] if rows else None
+        return result

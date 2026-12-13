@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Optional
+from typing import Any, Optional
 
 from models import (
     AdLimitRecord,
+    AllocationConstraints,
+    BoundedAuditRule,
     Candidate,
     CaseEvidence,
     DeliveryAssessment,
     DeliveryRecord,
+    ExtraSafetyCheck,
     MetricStatus,
     OutcomeReport,
     ScopeRecord,
@@ -51,12 +54,78 @@ def _is_replacement_definition(text: Optional[str]) -> bool:
     return any(p in low for p in REPLACEMENT_PHRASES)
 
 
+def _resolve_secondary_stream(
+    secondaries: list[SecondaryReport],
+    metric_name: str,
+) -> tuple[
+    Optional[int],
+    Optional[int],
+    Optional[Decimal],
+    MetricStatus,
+    Optional[str],
+    Any,
+    Optional[int],
+    list[str],
+]:
+    matching = [s for s in secondaries if s.metric == metric_name]
+    settled = [
+        s
+        for s in matching
+        if s.numerator is not None
+        and s.denominator is not None
+        and s.denominator > 0
+        and s.settles_on is None
+    ]
+    pending = [
+        s for s in matching if s.numerator is None or s.settles_on is not None
+    ]
+
+    if settled:
+        ordered = sorted(
+            settled,
+            key=lambda s: (s.reported_on, _report_sort_key(s.report_id)),
+        )
+        chosen = ordered[-1]
+        superseded = [s.report_id for s in ordered[:-1]] + [s.report_id for s in pending]
+        assert chosen.numerator is not None and chosen.denominator is not None
+        rate = (Decimal(100) * Decimal(chosen.numerator)) / Decimal(chosen.denominator)
+        return (
+            chosen.numerator,
+            chosen.denominator,
+            rate,
+            "confirmed",
+            chosen.report_id,
+            None,
+            chosen.window_days,
+            superseded,
+        )
+    if pending:
+        ordered_p = sorted(
+            pending,
+            key=lambda s: (s.reported_on, _report_sort_key(s.report_id)),
+        )
+        chosen_p = ordered_p[-1]
+        superseded = [s.report_id for s in ordered_p[:-1]]
+        return (
+            None,
+            chosen_p.denominator,
+            None,
+            "pending",
+            chosen_p.report_id,
+            chosen_p.settles_on,
+            chosen_p.window_days,
+            superseded,
+        )
+    return (None, None, None, "unavailable", None, None, None, [])
+
+
 def _reconcile_delivery(
     delivery: DeliveryRecord,
     outcomes: list[OutcomeReport],
     secondaries: list[SecondaryReport],
     success_event: str,
     secondary_metric: str,
+    extra_checks: list[ExtraSafetyCheck],
 ) -> DeliveryAssessment:
     notes: list[str] = []
 
@@ -78,7 +147,6 @@ def _reconcile_delivery(
     superseded_outcome_ids: list[str] = []
 
     if settled_outcomes:
-        # Sort by (is_replacement, reported_on, numeric report_id) and pick the latest governing row
         ordered = sorted(
             settled_outcomes,
             key=lambda o: (
@@ -117,62 +185,45 @@ def _reconcile_delivery(
     else:
         notes.append(f"No outcome report for event '{success_event}' by cutoff")
 
-    # --- 2. Secondary reports (resolved independently of outcome reports) ---
-    matching_sec = [s for s in secondaries if s.metric == secondary_metric]
-    settled_sec = [
-        s
-        for s in matching_sec
-        if s.numerator is not None
-        and s.denominator is not None
-        and s.denominator > 0
-        and s.settles_on is None
-    ]
-    pending_sec = [
-        s for s in matching_sec if s.numerator is None or s.settles_on is not None
-    ]
-
-    sec_num: Optional[int] = None
-    sec_den: Optional[int] = None
-    sec_rate: Optional[Decimal] = None
-    sec_status: MetricStatus = "unavailable"
-    sec_report_id: Optional[str] = None
-    sec_settles_on = None
-    sec_window_days: Optional[int] = None
-    superseded_sec_ids: list[str] = []
-
-    if settled_sec:
-        ordered_s = sorted(
-            settled_sec,
-            key=lambda s: (s.reported_on, _report_sort_key(s.report_id)),
-        )
-        chosen_s = ordered_s[-1]
-        superseded_sec_ids = [s.report_id for s in ordered_s[:-1]] + [
-            s.report_id for s in pending_sec
-        ]
-        sec_num = chosen_s.numerator
-        sec_den = chosen_s.denominator
-        assert sec_num is not None and sec_den is not None
-        sec_rate = (Decimal(100) * Decimal(sec_num)) / Decimal(sec_den)
-        sec_status = "confirmed"
-        sec_report_id = chosen_s.report_id
-        sec_window_days = chosen_s.window_days
-    elif pending_sec:
-        ordered_ps = sorted(
-            pending_sec,
-            key=lambda s: (s.reported_on, _report_sort_key(s.report_id)),
-        )
-        chosen_ps = ordered_ps[-1]
-        sec_status = "pending"
-        sec_report_id = chosen_ps.report_id
-        sec_settles_on = chosen_ps.settles_on
-        sec_den = chosen_ps.denominator
-        sec_window_days = chosen_ps.window_days
-        superseded_sec_ids = [s.report_id for s in ordered_ps[:-1]]
-        notes.append(
-            f"Secondary report {chosen_ps.report_id} pending (settles_on={chosen_ps.settles_on})"
-        )
-    else:
+    # --- 2. Primary secondary_metric stream ---
+    (
+        sec_num,
+        sec_den,
+        sec_rate,
+        sec_status,
+        sec_report_id,
+        sec_settles_on,
+        sec_window_days,
+        superseded_sec_ids,
+    ) = _resolve_secondary_stream(secondaries, secondary_metric)
+    if sec_status == "pending":
+        notes.append(f"Secondary report {sec_report_id} pending (settles_on={sec_settles_on})")
+    elif sec_status == "unavailable":
         notes.append(f"No secondary report for metric '{secondary_metric}' by cutoff")
+
+    # --- 3. Any extra safety-check secondary metrics (e.g. case_429 live_mode_misrouting_rate) ---
+    extra_secondary_results: dict[str, dict[str, Any]] = {}
+    for chk in extra_checks:
+        e_num, e_den, e_rate, e_status, e_rid, e_settles, _, _ = _resolve_secondary_stream(
+            secondaries, chk.metric
+        )
+        passed: Optional[bool] = None
+        if e_status == "confirmed" and e_rate is not None and e_num is not None:
+            if chk.require_zero_count:
+                passed = e_num == 0
+            elif chk.operator == "<=":
+                passed = e_rate <= chk.limit_pct
+            elif chk.operator == ">=":
+                passed = e_rate >= chk.limit_pct
+        extra_secondary_results[chk.metric] = {
+            "report_id": e_rid,
+            "numerator": e_num,
+            "denominator": e_den,
+            "rate_pct": str(e_rate) if e_rate is not None else None,
+            "status": e_status,
+            "settles_on": str(e_settles) if e_settles else None,
+            "passed": passed,
+        }
 
     return DeliveryAssessment(
         delivery_id=delivery.delivery_id,
@@ -193,6 +244,7 @@ def _reconcile_delivery(
         secondary_settles_on=sec_settles_on,
         secondary_window_days=sec_window_days,
         superseded_secondary_ids=superseded_sec_ids,
+        extra_secondary_results=extra_secondary_results,
         notes=notes,
     )
 
@@ -201,10 +253,8 @@ def _active_ad_limit(
     limits: list[AdLimitRecord],
     as_of_limit_date,
 ) -> tuple[Optional[Decimal], list[str]]:
-    """Select the governing ad-specific spend cap from limits reported by cutoff."""
     if not limits:
         return None, []
-    # Prefer limits effective on or before the decision deadline; take latest effective_on / reported_on
     applicable = [
         lim
         for lim in limits
@@ -238,6 +288,24 @@ def _check_secondary_limit(
     return None
 
 
+def _match_bounded_audit(
+    ad_id: str,
+    scope_id: str,
+    delivery_ids: set[str],
+    audits: list[BoundedAuditRule],
+) -> Optional[BoundedAuditRule]:
+    for rule in audits:
+        if rule.delivery_id and rule.delivery_id in delivery_ids:
+            return rule
+        if rule.ad_id and rule.scope_id and rule.ad_id == ad_id and rule.scope_id == scope_id:
+            return rule
+        if rule.ad_id and not rule.scope_id and rule.ad_id == ad_id:
+            return rule
+        if rule.scope_id and not rule.ad_id and rule.scope_id == scope_id:
+            return rule
+    return None
+
+
 def round_display(val: Optional[Decimal], places: int = 2) -> Optional[float]:
     if val is None:
         return None
@@ -245,9 +313,13 @@ def round_display(val: Optional[Decimal], places: int = 2) -> Optional[float]:
     return float(val.quantize(q, rounding=ROUND_HALF_UP))
 
 
-def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], list[Candidate]]:
+def reconcile_case(
+    evidence: CaseEvidence,
+    constraints: Optional[AllocationConstraints] = None,
+) -> tuple[list[DeliveryAssessment], list[Candidate]]:
     """Reconcile all deliveries in a case and pool them into (ad_id, scope_id) candidates."""
     req = evidence.request
+    constraints = constraints or AllocationConstraints()
     scope_map: dict[str, ScopeRecord] = {s.scope_id: s for s in evidence.scopes}
 
     outcomes_by_delivery: dict[str, list[OutcomeReport]] = defaultdict(list)
@@ -265,6 +337,11 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
     assessments: list[DeliveryAssessment] = []
     by_candidate: dict[tuple[str, str], list[DeliveryAssessment]] = defaultdict(list)
 
+    # --- Extra safety checks (ONLY metrics distinct from req.secondary_metric, e.g. case_429) ---
+    effective_extra_checks = [
+        chk for chk in constraints.extra_safety_checks if chk.metric != req.secondary_metric
+    ]
+
     for d in evidence.deliveries:
         assessment = _reconcile_delivery(
             delivery=d,
@@ -272,6 +349,7 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
             secondaries=sec_by_delivery.get(d.delivery_id, []),
             success_event=req.success_event,
             secondary_metric=req.secondary_metric,
+            extra_checks=effective_extra_checks,
         )
         assessments.append(assessment)
         by_candidate[(d.ad_id, d.scope_id)].append(assessment)
@@ -296,6 +374,7 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
             primary_status = "unavailable"
 
         primary_value: Optional[Decimal] = None
+        net_value_per_dollar: Optional[Decimal] = None
         primary_unit = "USD"
         if req.objective == "cost_per_outcome":
             primary_unit = "USD"
@@ -303,7 +382,6 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
                 if total_outcomes > 0:
                     primary_value = total_spend / Decimal(total_outcomes)
                 else:
-                    # Confirmed zero outcomes -> cost per outcome is undefined (null)
                     primary_value = None
         elif req.objective == "max_confirmed_outcomes":
             primary_unit = "outcomes"
@@ -311,18 +389,24 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
                 primary_value = Decimal(total_outcomes)
         elif req.objective == "net_value":
             primary_unit = "USD"
-            if (
-                primary_status == "confirmed"
-                and total_outcomes is not None
-                and req.outcome_value_usd is not None
-            ):
-                unit_contrib = req.outcome_value_usd - (req.incentive_cost_usd or Decimal("0"))
-                primary_value = unit_contrib * Decimal(total_outcomes) - total_spend
+            if primary_status == "confirmed" and total_outcomes is not None:
+                if ad_id in constraints.ad_contribution_overrides:
+                    # Signed per-unit net contribution (already reflects returns/credits)
+                    unit_contrib = constraints.ad_contribution_overrides[ad_id]
+                    primary_value = unit_contrib * Decimal(total_outcomes) - total_spend
+                elif req.outcome_value_usd is not None:
+                    unit_contrib = req.outcome_value_usd - (req.incentive_cost_usd or Decimal("0"))
+                    primary_value = unit_contrib * Decimal(total_outcomes) - total_spend
+                if primary_value is not None and total_spend > Decimal("0"):
+                    net_value_per_dollar = primary_value / total_spend
 
         # --- Secondary aggregation (summed numerators / summed denominators) ---
         sec_num: Optional[int] = None
         sec_den: Optional[int] = None
         sec_val: Optional[Decimal] = None
+        sec_best: Optional[Decimal] = None
+        sec_worst: Optional[Decimal] = None
+
         if all(a.secondary_status == "confirmed" for a in group):
             sec_num = sum(a.secondary_numerator or 0 for a in group)
             sec_den = sum(a.secondary_denominator or 0 for a in group)
@@ -339,6 +423,44 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
         meets_limit = _check_secondary_limit(
             sec_val, req.secondary_operator, req.secondary_limit_pct, sec_status
         )
+
+        # --- Bounded audit override (e.g. case_642 / case_643) ---
+        del_ids = {a.delivery_id for a in group}
+        audit_rule = _match_bounded_audit(ad_id, scope_id, del_ids, constraints.bounded_audits)
+        if audit_rule is not None and audit_rule.total_cohort > 0:
+            cohort = Decimal(audit_rule.total_cohort)
+            sec_best = (Decimal(100) * Decimal(audit_rule.known_events)) / cohort
+            sec_worst = (
+                Decimal(100) * Decimal(audit_rule.known_events + audit_rule.unresolved_count)
+            ) / cohort
+            limit_to_use = (
+                audit_rule.worst_case_limit_pct
+                if audit_rule.worst_case_limit_pct is not None
+                else req.secondary_limit_pct
+            )
+            sec_num = audit_rule.known_events
+            sec_den = audit_rule.total_cohort
+            sec_val = sec_worst if req.secondary_operator == "<=" else sec_best
+            sec_status = "partial_window"
+            if req.secondary_operator == "<=":
+                meets_limit = sec_worst <= limit_to_use
+            else:
+                meets_limit = sec_best >= limit_to_use
+
+        # --- Extra safety checks (e.g. case_429 separate zero-misroute check) ---
+        extra_failures: list[str] = []
+        for chk in effective_extra_checks:
+            chk_results = [a.extra_secondary_results.get(chk.metric, {}) for a in group]
+            if any(r.get("passed") is False for r in chk_results):
+                extra_failures.append(f"failed_extra_check:{chk.metric}")
+            elif any(r.get("passed") is None for r in chk_results):
+                extra_failures.append(f"unresolved_extra_check:{chk.metric}")
+
+        # --- Agent-specified exclusions (e.g. creative disapproval) ---
+        agent_exclusions: list[str] = []
+        for ex in constraints.excluded_placements:
+            if ex.ad_id == ad_id and (ex.scope_id is None or ex.scope_id == scope_id):
+                agent_exclusions.append(f"agent_excluded:{ex.reason}")
 
         # --- Caps & eligibility ---
         ad_limit_cap, ad_limit_ids = _active_ad_limit(
@@ -362,6 +484,8 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
             exclusion_reasons.append("failed_secondary_limit")
         elif meets_limit is None:
             exclusion_reasons.append(f"secondary_{sec_status}")
+        exclusion_reasons.extend(extra_failures)
+        exclusion_reasons.extend(agent_exclusions)
 
         candidates.append(
             Candidate(
@@ -379,10 +503,13 @@ def reconcile_case(evidence: CaseEvidence) -> tuple[list[DeliveryAssessment], li
                 primary_value=primary_value,
                 primary_unit=primary_unit,
                 primary_status=primary_status,
+                net_value_per_dollar=net_value_per_dollar,
                 secondary_metric_name=req.secondary_metric,
                 secondary_numerator=sec_num,
                 secondary_denominator=sec_den,
                 secondary_value_pct=sec_val,
+                secondary_best_case_pct=sec_best,
+                secondary_worst_case_pct=sec_worst,
                 secondary_status=sec_status,
                 secondary_operator=req.secondary_operator,
                 secondary_limit_pct=req.secondary_limit_pct,

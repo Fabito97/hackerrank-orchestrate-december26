@@ -156,6 +156,67 @@ class CaseEvidence(BaseModel):
     excluded_records: list[ExcludedRecord] = Field(default_factory=list)
 
 
+# --- Phase 2: Agent-extracted prose constraints ---
+
+class SharedCapRule(BaseModel):
+    ad_ids: list[str] = Field(default_factory=list)
+    scope_ids: list[str] = Field(default_factory=list)
+    max_spend_usd: Decimal
+    source_note: str = ""
+
+
+class BoundedAuditRule(BaseModel):
+    ad_id: Optional[str] = None
+    scope_id: Optional[str] = None
+    delivery_id: Optional[str] = None
+    total_cohort: int
+    adjudicated_count: int
+    unresolved_count: int
+    known_events: int
+    worst_case_limit_pct: Optional[Decimal] = None
+
+
+class ExtraSafetyCheck(BaseModel):
+    metric: str
+    operator: SecondaryOperator = "<="
+    limit_pct: Decimal = Decimal("0")
+    require_zero_count: bool = False
+
+
+class FixedPackageLeg(BaseModel):
+    ad_id: str
+    scope_id: str
+    spend_usd: Decimal
+    expected_outcomes: Decimal
+    expected_sec_numerator: Decimal = Decimal("0")
+    expected_sec_denominator: Decimal = Decimal("0")
+
+
+class FixedPackageOption(BaseModel):
+    option_name: str
+    legs: list[FixedPackageLeg] = Field(default_factory=list)
+    conflicts_with: list[str] = Field(default_factory=list)
+    account_wide_secondary_check: bool = True
+
+
+class ExcludedPlacement(BaseModel):
+    ad_id: str
+    scope_id: Optional[str] = None
+    reason: str
+
+
+class AllocationConstraints(BaseModel):
+    """Prose-extracted rules passed by the agent into deterministic reconciliation & allocation."""
+
+    shared_caps: list[SharedCapRule] = Field(default_factory=list)
+    ad_contribution_overrides: dict[str, Decimal] = Field(default_factory=dict)
+    bounded_audits: list[BoundedAuditRule] = Field(default_factory=list)
+    extra_safety_checks: list[ExtraSafetyCheck] = Field(default_factory=list)
+    fixed_packages: list[FixedPackageOption] = Field(default_factory=list)
+    excluded_placements: list[ExcludedPlacement] = Field(default_factory=list)
+    max_single_block_only: bool = False
+
+
 class DeliveryAssessment(BaseModel):
     delivery_id: str
     ad_id: str
@@ -175,6 +236,7 @@ class DeliveryAssessment(BaseModel):
     secondary_settles_on: Optional[date] = None
     secondary_window_days: Optional[int] = None
     superseded_secondary_ids: list[str] = Field(default_factory=list)
+    extra_secondary_results: dict[str, dict[str, Any]] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
 
 
@@ -193,10 +255,13 @@ class Candidate(BaseModel):
     primary_value: Optional[Decimal] = None
     primary_unit: str = "USD"
     primary_status: MetricStatus
+    net_value_per_dollar: Optional[Decimal] = None
     secondary_metric_name: str
     secondary_numerator: Optional[int] = None
     secondary_denominator: Optional[int] = None
     secondary_value_pct: Optional[Decimal] = None
+    secondary_best_case_pct: Optional[Decimal] = None
+    secondary_worst_case_pct: Optional[Decimal] = None
     secondary_status: MetricStatus
     secondary_operator: SecondaryOperator
     secondary_limit_pct: Decimal
@@ -215,6 +280,28 @@ class AllocationItem(BaseModel):
 class EvidenceRef(BaseModel):
     source_id: str
     detail: str
+
+
+class ToolCallTrace(BaseModel):
+    turn: int
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    result_summary: Any = None
+    is_error: bool = False
+
+
+class LLMUsageRecord(BaseModel):
+    case_id: str
+    stage: str
+    provider: str = "google"
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    retries: int = 0
+    estimated_cost_usd: float = 0.0
 
 
 class PlanResult(BaseModel):

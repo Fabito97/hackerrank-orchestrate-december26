@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Optional
 
-from models import Candidate, CaseEvidence, DeliveryAssessment, PlanResult
+from models import (
+    AllocationConstraints,
+    Candidate,
+    CaseEvidence,
+    DeliveryAssessment,
+    PlanResult,
+    ToolCallTrace,
+)
 
 
 def write_case_trace(
@@ -14,8 +22,10 @@ def write_case_trace(
     assessments: list[DeliveryAssessment],
     candidates: list[Candidate],
     plan: PlanResult,
+    tool_calls: Optional[list[ToolCallTrace]] = None,
+    constraints: Optional[AllocationConstraints] = None,
 ) -> Path:
-    """Write a structured JSON trace for a single case, including post-cutoff exclusions."""
+    """Write a structured JSON trace for a single case, including post-cutoff exclusions and agent tool calls."""
     out_dir = Path(trace_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     trace_path = out_dir / f"{evidence.request.case_id}.json"
@@ -34,6 +44,8 @@ def write_case_trace(
             "video_segments": len(evidence.video_segments),
         },
         "excluded_records": [e.model_dump(mode="json") for e in evidence.excluded_records],
+        "applied_constraints": constraints.model_dump(mode="json") if constraints else {},
+        "tool_calls": [t.model_dump(mode="json") for t in (tool_calls or [])],
         "delivery_assessments": [a.model_dump(mode="json") for a in assessments],
         "candidates": [
             c.model_dump(mode="json", exclude={"assessments"}) for c in candidates
