@@ -38,15 +38,18 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-4-hydrogen": (0.50, 3.00),
     "gemini-3.5-flash-lite": (0.10, 0.40),
+    "gemini-3.1-flash-lite": (0.08, 0.30),
     "gemini-4-neon": (1.25, 10.00),
     "gemini-4-carbon": (2.50, 15.00),
+    "gemma-4-31b-it": (0.05, 0.15),
+    "gemma-4-26b-a4b-it": (0.04, 0.12),
 }
 
 SYSTEM_INSTRUCTION = """You are a senior digital advertising budget allocation agent.
-You must solve the client's marketing request using ONLY evidence available on or before `as_of` via the provided tools.
+You must solve the client's marketing request using ONLY evidence available on or before `as_of` via the preloaded evidence and provided tools.
 
 STRICT RULES:
-1. NEVER invent numbers, IDs, or post-cutoff facts. Always call `get_reconciled_candidates` first to inspect verified metrics, caps, ad copy, and limits.
+1. NEVER invent numbers, IDs, or post-cutoff facts. Reconciled candidates (and any A/B comparisons) as of `as_of` are ALREADY preloaded below — do NOT call `get_reconciled_candidates` or `get_ab_comparisons` again unless you need to pass `extra_safety_metrics`.
 2. Read `request.question` and `ad_limits` carefully for prose-only rules that are NOT in the CSV columns:
    - Shared spend caps across multiple ads/scopes (use only the latest cap effective/published on or before `as_of`).
    - Per-ad signed contribution values for `net_value` (pass via `ad_contribution_overrides`).
@@ -55,12 +58,11 @@ STRICT RULES:
    - Fixed, indivisible booking packages with overlapping options (pass via `fixed_packages`).
    - Creative or audience exclusions explicitly stated in prose (pass via `excluded_placements`).
    - Single-block constraints ("run one more $X block" -> set `max_single_block_only: true`).
-3. If the case mentions an A/B test or comparison, call `get_ab_comparisons`.
-4. If the case mentions a specific external/peer delivery or ad ID not in the case scopes, call `get_reference_record`.
-5. Call `inspect_creative` whenever visual/media content could change eligibility/approval (e.g., an ad_limit or question requires a specific object/scene/text in a served window) OR when the request asks for a creative edit, timestamped opening-shot test, or new creative brief. Never guess what appears in an image or video from filenames or segment click counts alone. If visual inspection shows an ad fails a required placement condition, block it via `excluded_placements` in `compute_allocation_plan`.
-6. ALWAYS call `compute_allocation_plan` with any extracted constraints to get the exact, verified dollar allocations and unallocated budget.
-7. If the request asks to price a proposed future test against remaining budget or a deadline, call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, `fits_budget` (and `fits_deadline` if applicable) in the `proposed` entry of `comparisons`.
-8. Once you have the verified plan, reply with a single JSON object (no markdown fences) with these keys:
+3. If the case mentions a specific external/peer delivery or ad ID not in the preloaded candidates, call `get_reference_record`.
+4. Call `inspect_creative` ONLY when visual/media content could change eligibility/approval (e.g., an ad_limit or question requires a specific object/scene/text in a served window) OR when the request asks for a creative edit, timestamped opening-shot test, or new creative brief. Never guess what appears in an image or video from filenames or segment click counts alone. If visual inspection shows an ad fails a required placement condition, block it via `excluded_placements` in `compute_allocation_plan`.
+5. ALWAYS call `compute_allocation_plan` with any extracted constraints to get the exact, verified dollar allocations and unallocated budget.
+6. If the request asks to price a proposed future test against remaining budget or a deadline, call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, `fits_budget` (and `fits_deadline` if applicable) in the `proposed` entry of `comparisons`.
+7. Once you have the verified plan, reply with a single JSON object (no markdown fences) with these keys:
    {
      "rationale": "Concise explanation answering every part of the client's question, citing exact numbers and what could change the plan.",
      "creative_recommendations": [
@@ -233,17 +235,31 @@ class AllocationAgent:
             timeout_seconds=self.timeout_seconds,
         )
 
-        scope_summary = [
-            {
-                "scope_id": s.scope_id,
-                "region": s.region,
-                "audience": s.audience,
-                "language": s.language,
-                "eligible": s.eligible,
-                "max_spend_usd": str(s.max_spend_usd) if s.max_spend_usd is not None else None,
-            }
-            for s in evidence.scopes
-        ]
+        # Preload as_of-filtered reconciled candidates (and A/B comparisons if present) to cut 1-2 wasted turns/case
+        preloaded_cands = toolbox.get_reconciled_candidates({})
+        tool_traces.append(
+            ToolCallTrace(
+                turn=0,
+                tool_name="get_reconciled_candidates",
+                arguments={"preloaded": True},
+                result_summary={"candidate_count": len(preloaded_cands.get("candidates", []))},
+                is_error=False,
+            )
+        )
+        ab_section = ""
+        if evidence.ab_tests:
+            preloaded_ab = toolbox.get_ab_comparisons({})
+            tool_traces.append(
+                ToolCallTrace(
+                    turn=0,
+                    tool_name="get_ab_comparisons",
+                    arguments={"preloaded": True},
+                    result_summary={"comparison_count": len(preloaded_ab.get("comparisons", []))},
+                    is_error=False,
+                )
+            )
+            ab_section = f"\nCOMPLETED A/B COMPARISONS (as_of <= {req.as_of.isoformat()}):\n{json.dumps(preloaded_ab, ensure_ascii=False)}\n"
+
         initial_prompt = (
             f"CASE_ID: {req.case_id}\n"
             f"CAMPAIGN_ID: {req.campaign_id}\n"
@@ -257,7 +273,8 @@ class AllocationAgent:
             f"SECONDARY_METRIC: {req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct}%\n\n"
             f"CLIENT QUESTION:\n{req.question}\n\n"
             f"CAMPAIGN BRIEF ({evidence.brief_path}):\n{evidence.brief_text or 'N/A'}\n\n"
-            f"CASE SCOPES:\n{json.dumps(scope_summary, ensure_ascii=False)}\n"
+            f"RECONCILED CANDIDATES (as_of <= {req.as_of.isoformat()}):\n{json.dumps(preloaded_cands, ensure_ascii=False)}\n"
+            f"{ab_section}"
         )
 
         interaction = self._call_interaction(
