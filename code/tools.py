@@ -11,16 +11,74 @@ from allocation import build_plan
 from creative import CreativeInspector
 from evidence import DatasetStore
 from measurement import reconcile_case
-from measurement.reconciler import round_display
+from measurement.reconciler import classify_ad_limits, round_display
 from models import (
+    AdLimitRecord,
     AdRecord,
     AllocationConstraints,
     Candidate,
     CaseEvidence,
     DeliveryAssessment,
     ExtraSafetyCheck,
+    FixedPackageLeg,
+    FixedPackageOption,
     PlanResult,
 )
+
+
+def derive_single_booking_packages(
+    evidence: CaseEvidence,
+    candidates: list[Candidate],
+) -> list[FixedPackageOption]:
+    """Deterministically build mutually exclusive single-booking packages for 'Round the projected count down' cases.
+
+    Uses exact floor(quote * qualifying_outcomes / historical_spend) from settled SQLite records.
+    """
+    req = evidence.request
+    if "round the projected count down" not in req.question.lower():
+        return []
+
+    limits_by_pair: dict[tuple[str, str], list[AdLimitRecord]] = defaultdict(list)
+    for lim in evidence.ad_limits:
+        limits_by_pair[(lim.scope_id, lim.ad_id)].append(lim)
+
+    raw_options: list[FixedPackageOption] = []
+    for c in candidates:
+        if not c.fundable or c.total_spend_usd <= Decimal("0") or c.qualifying_outcomes is None:
+            continue
+        gov, _, _ = classify_ad_limits(limits_by_pair.get((c.scope_id, c.ad_id), []), req.decision_deadline)
+        quote = gov.max_spend_usd if (gov and gov.max_spend_usd and gov.max_spend_usd > 0) else c.effective_cap_usd
+        if quote is None or quote <= Decimal("0"):
+            continue
+        # Exact integer floor: floor(quote * qualifying_outcomes / total_spend_usd)
+        projected = (quote * Decimal(c.qualifying_outcomes)) // c.total_spend_usd
+        opt_name = f"{c.ad_id}@{c.scope_id}"
+        raw_options.append(
+            FixedPackageOption(
+                option_name=opt_name,
+                legs=[
+                    FixedPackageLeg(
+                        ad_id=c.ad_id,
+                        scope_id=c.scope_id,
+                        spend_usd=quote,
+                        expected_outcomes=projected,
+                        expected_sec_numerator=Decimal(c.secondary_numerator or 0),
+                        expected_sec_denominator=Decimal(c.secondary_denominator or 0),
+                    )
+                ],
+                conflicts_with=[],
+                account_wide_secondary_check=True,
+            )
+        )
+
+    if not raw_options:
+        return []
+
+    # Mutually exclusive: at most one single-booking quote may be selected
+    all_names = [o.option_name for o in raw_options]
+    for opt in raw_options:
+        opt.conflicts_with = [n for n in all_names if n != opt.option_name]
+    return raw_options
 
 # Gemini Interactions API function tool definitions (shared by agent and optional LLM evaluator)
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -286,18 +344,20 @@ class CaseToolbox:
 
         all_sec_metrics = sorted({s.metric for s in self.evidence.secondary_reports})
         scope_map = {s.scope_id: s for s in self.evidence.scopes}
-        limits_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        raw_limits_by_pair: dict[tuple[str, str], list[AdLimitRecord]] = defaultdict(list)
         for lim in self.evidence.ad_limits:
-            limits_by_pair[(lim.scope_id, lim.ad_id)].append(
-                {
-                    "limit_id": lim.limit_id,
-                    "max_spend_usd": str(lim.max_spend_usd) if lim.max_spend_usd is not None else None,
-                    "remaining_capacity": lim.remaining_capacity,
-                    "effective_on": str(lim.effective_on) if lim.effective_on else None,
-                    "reported_on": str(lim.reported_on),
-                    "reason": lim.reason,
-                }
-            )
+            raw_limits_by_pair[(lim.scope_id, lim.ad_id)].append(lim)
+
+        def _fmt_lim(lim: AdLimitRecord) -> dict[str, Any]:
+            return {
+                "limit_id": lim.limit_id,
+                "max_spend_usd": str(lim.max_spend_usd) if lim.max_spend_usd is not None else None,
+                "remaining_capacity": lim.remaining_capacity,
+                "effective_on": str(lim.effective_on) if lim.effective_on else None,
+                "reported_on": str(lim.reported_on),
+                "reason": lim.reason,
+            }
+
         segs_by_delivery: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for seg in self.evidence.video_segments:
             segs_by_delivery[seg.delivery_id].append(
@@ -315,6 +375,9 @@ class CaseToolbox:
         for c in candidates:
             sc = scope_map[c.scope_id]
             ad = self.evidence.ads.get(c.ad_id)
+            gov_lim, sup_lims, fut_lims = classify_ad_limits(
+                raw_limits_by_pair.get((c.scope_id, c.ad_id), []), req.decision_deadline
+            )
             cand_rows.append(
                 {
                     "ad_id": c.ad_id,
@@ -325,7 +388,9 @@ class CaseToolbox:
                     "ad_source": c.ad_source,
                     "scope_eligible": c.scope_eligible,
                     "scope_max_spend_usd": str(c.scope_max_spend_usd) if c.scope_max_spend_usd is not None else None,
-                    "ad_limits": limits_by_pair.get((c.scope_id, c.ad_id), []),
+                    "governing_ad_limit": _fmt_lim(gov_lim) if gov_lim else None,
+                    "superseded_ad_limits": [_fmt_lim(l) for l in sup_lims],
+                    "future_ad_limits": [_fmt_lim(l) for l in fut_lims],
                     "total_spend_usd": str(c.total_spend_usd),
                     "qualifying_outcomes": c.qualifying_outcomes,
                     "primary_value": round_display(c.primary_value, 4),
@@ -437,6 +502,10 @@ class CaseToolbox:
     def compute_allocation_plan(self, args: dict[str, Any]) -> dict[str, Any]:
         self.active_constraints = AllocationConstraints.model_validate(args or {})
         assessments, candidates = reconcile_case(self.evidence, self.active_constraints)
+        # Deterministically enforce single-booking floored quote projections when requested
+        auto_pkgs = derive_single_booking_packages(self.evidence, candidates)
+        if auto_pkgs:
+            self.active_constraints.fixed_packages = auto_pkgs
         plan = build_plan(self.evidence, candidates, self.active_constraints)
         self.last_assessments, self.last_candidates, self.locked_plan = assessments, candidates, plan
         return {
@@ -450,6 +519,21 @@ class CaseToolbox:
             ],
             "unallocated_budget_usd": str(plan.unallocated_budget_usd),
             "decision_metrics": plan.decision_metrics,
+            "fixed_packages_evaluated": [
+                {
+                    "option_name": o.option_name,
+                    "legs": [
+                        {
+                            "ad_id": l.ad_id,
+                            "scope_id": l.scope_id,
+                            "spend_usd": str(l.spend_usd),
+                            "projected_outcomes": str(l.expected_outcomes),
+                        }
+                        for l in o.legs
+                    ],
+                }
+                for o in self.active_constraints.fixed_packages
+            ],
             "baseline_rationale": plan.rationale,
         }
 

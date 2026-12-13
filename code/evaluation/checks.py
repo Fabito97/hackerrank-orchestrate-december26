@@ -1,9 +1,10 @@
-"""Independent Evidence, Reasoning, and Decision checks + optional Gemini qualitative auditor."""
+"""Independent Evidence, Reasoning, and Decision checks + standalone reference solver."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections import defaultdict
 from decimal import Decimal
@@ -18,13 +19,31 @@ from agent import DEFAULT_MODEL, UsageTracker, estimate_cost_usd, extract_json_o
 from creative import CreativeInspector
 from evidence import DatasetStore
 from measurement import reconcile_case
-from measurement.reconciler import round_display
-from models import AllocationConstraints, CaseEvidence, LLMUsageRecord, MarketingRequest
+from measurement.reconciler import classify_ad_limits, round_display
+from models import (
+    AdLimitRecord,
+    AllocationConstraints,
+    Candidate,
+    CaseEvidence,
+    LLMUsageRecord,
+    MarketingRequest,
+)
 from tools import CaseToolbox, EVALUATOR_TOOL_DEFINITIONS
 
 load_dotenv()
 
 VerdictLabel = Literal["PASS", "NEEDS_REVIEW", "FAIL"]
+
+INTERNAL_TOOL_LABELS = (
+    "reconciled_candidates",
+    "reconciled candidates",
+    "compute_allocation_plan",
+    "inspect_creative",
+    "get_ab_comparisons",
+    "get_reference_record",
+    "price_proposed_test",
+    "ad_limits",
+)
 
 
 class CaseVerdict(BaseModel):
@@ -43,7 +62,7 @@ def verify_source_ids(
     store: DatasetStore,
     evidence_refs: list[dict[str, Any]],
 ) -> tuple[list[str], list[str]]:
-    """Verify cited source_ids exist by as_of and flag any post-cutoff leakage."""
+    """Verify cited source_ids exist by as_of, fail on post-cutoff leaks and internal tool names."""
     failures: list[str] = []
     warnings: list[str] = []
 
@@ -71,12 +90,15 @@ def verify_source_ids(
         if not sid:
             failures.append("Empty source_id in evidence_refs_json")
             continue
+        low = sid.lower()
+        if any(lbl in low for lbl in INTERNAL_TOOL_LABELS) or "," in sid:
+            failures.append(f"Invalid non-record source_id in evidence_refs_json: {sid}")
+            continue
         if sid in excluded_ids:
             failures.append(f"Post-cutoff record leaked into evidence_refs_json: {sid}")
             continue
         if sid in valid_ids:
             continue
-        # Check external reference lookup (still gated by as_of) for peer/historical IDs
         found_ext = False
         if sid.startswith("delivery_"):
             r = store.get_reference_record(as_of=req.as_of, delivery_id=sid)
@@ -105,6 +127,110 @@ def _load_trace(trace_dir: Optional[Path], case_id: str) -> Optional[dict[str, A
         return None
 
 
+def _independent_single_booking_check(
+    evidence: CaseEvidence,
+    candidates: list[Candidate],
+    spend_by_pair: dict[tuple[str, str], Decimal],
+) -> list[str]:
+    """Standalone evaluator solver for 'Round the projected count down' single-booking cases.
+
+    Does NOT call build_plan(); computes floor(quote * outcomes / spend) directly from SQLite records.
+    """
+    req = evidence.request
+    if "round the projected count down" not in req.question.lower():
+        return []
+
+    limits_by_pair: dict[tuple[str, str], list[AdLimitRecord]] = defaultdict(list)
+    for lim in evidence.ad_limits:
+        limits_by_pair[(lim.scope_id, lim.ad_id)].append(lim)
+
+    feasible_quotes: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
+    for c in candidates:
+        if not c.fundable or c.total_spend_usd <= Decimal("0") or c.qualifying_outcomes is None:
+            continue
+        gov, _, _ = classify_ad_limits(limits_by_pair.get((c.scope_id, c.ad_id), []), req.decision_deadline)
+        quote = gov.max_spend_usd if (gov and gov.max_spend_usd and gov.max_spend_usd > 0) else c.effective_cap_usd
+        if quote is None or quote <= Decimal("0") or quote > req.budget_usd:
+            continue
+        proj = (quote * Decimal(c.qualifying_outcomes)) // c.total_spend_usd
+        feasible_quotes[(c.ad_id, c.scope_id)] = (quote, proj)
+
+    failures: list[str] = []
+    if not feasible_quotes:
+        if spend_by_pair:
+            failures.append("Single-booking case funded an option when no feasible signed quote exists")
+        return failures
+
+    if len(spend_by_pair) != 1:
+        failures.append(
+            f"Single-booking case must fund exactly 1 full signed quote, got {len(spend_by_pair)} placements"
+        )
+        return failures
+
+    (chosen_pair, chosen_amt) = next(iter(spend_by_pair.items()))
+    if chosen_pair not in feasible_quotes:
+        failures.append(f"Funded {chosen_pair} is not a feasible signed quote")
+        return failures
+
+    expected_quote, chosen_proj = feasible_quotes[chosen_pair]
+    if abs(chosen_amt - expected_quote) > Decimal("0.01"):
+        failures.append(
+            f"Single-booking quote amount mismatch for {chosen_pair}: funded ${chosen_amt}, signed quote is ${expected_quote}"
+        )
+
+    best_proj = max(proj for _, proj in feasible_quotes.values())
+    if chosen_proj < best_proj:
+        best_opts = [
+            f"{p[0]}/{p[1]} (${q} -> {pr})"
+            for p, (q, pr) in feasible_quotes.items()
+            if pr == best_proj
+        ]
+        failures.append(
+            f"Suboptimal single-booking choice: funded {chosen_pair} (projected {chosen_proj}) < optimum {best_proj} ({', '.join(best_opts)})"
+        )
+    return failures
+
+
+def _validate_proposed_comparison(comp: dict[str, Any], unalloc_dec: Decimal, question: str) -> list[str]:
+    errs: list[str] = []
+    arms = comp.get("arms")
+    varied = comp.get("varied")
+    held = comp.get("held_fixed")
+    rule = comp.get("decision_rule")
+
+    if not isinstance(arms, list) or len(arms) < 2:
+        errs.append("Proposed comparison missing at least 2 arms")
+    if not isinstance(varied, list) or len(varied) < 1:
+        errs.append("Proposed comparison missing varied element(s)")
+    if not isinstance(held, list) or len(held) < 1:
+        errs.append("Proposed comparison missing held_fixed condition(s)")
+    if not isinstance(rule, str) or not rule.strip():
+        errs.append("Proposed comparison missing decision_rule")
+
+    # If the question quotes explicit arm/setup prices, verify pricing fields exist and reconcile
+    q_low = question.lower()
+    has_price_in_q = bool(re.search(r"\$\d+(?:\.\d+)?\s*(?:per arm|each|setup|fee)", q_low))
+    if has_price_in_q:
+        if "estimated_cost_usd" not in comp or "available_for_test_usd" not in comp or "fits_budget" not in comp:
+            errs.append("Request gives test prices but proposed comparison omits estimated_cost_usd/available_for_test_usd/fits_budget")
+
+    if "estimated_cost_usd" in comp and "available_for_test_usd" in comp:
+        try:
+            est_c = Decimal(str(comp["estimated_cost_usd"]))
+            avail_c = Decimal(str(comp["available_for_test_usd"]))
+            if abs(avail_c - unalloc_dec) > Decimal("0.01"):
+                errs.append(
+                    f"Proposed test available_for_test_usd ({avail_c}) != unallocated_budget_usd ({unalloc_dec})"
+                )
+            if "fits_budget" in comp and bool(comp["fits_budget"]) != (est_c <= avail_c):
+                errs.append(
+                    f"Proposed test fits_budget ({comp['fits_budget']}) disagrees with {est_c} <= {avail_c}"
+                )
+        except Exception:  # noqa: BLE001
+            errs.append("Invalid numeric values in proposed comparison pricing fields")
+    return errs
+
+
 def evaluate_case_deterministic(
     request: MarketingRequest,
     row: dict[str, str],
@@ -117,11 +243,9 @@ def evaluate_case_deterministic(
     dc_failures: list[str] = []
     warnings: list[str] = []
 
-    # Independent read-only fetch from dataset/
     evidence = store.fetch_case_evidence(request)
     trace = _load_trace(trace_dir, request.case_id)
 
-    # Load any agent-applied prose constraints from trace (re-validated against source!)
     constraints = AllocationConstraints()
     if trace and isinstance(trace.get("applied_constraints"), dict) and trace["applied_constraints"]:
         try:
@@ -129,7 +253,6 @@ def evaluate_case_deterministic(
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"Could not parse applied_constraints from trace: {exc}")
 
-    # Independently recompute all delivery assessments & candidate metrics
     _, candidates = reconcile_case(evidence, constraints)
     cand_map = {(c.ad_id, c.scope_id): c for c in candidates}
     scope_map = {s.scope_id: s for s in evidence.scopes}
@@ -174,7 +297,6 @@ def evaluate_case_deterministic(
         ev_failures.extend(src_fail)
         warnings.extend(src_warn)
 
-    # Check rationale does not cite excluded post-cutoff report IDs as active facts
     for ex in evidence.excluded_records:
         if ex.table in ("outcome_reports", "secondary_reports") and ex.record_id in str(metrics):
             ev_failures.append(f"Post-cutoff report {ex.record_id} referenced in decision_metrics_json")
@@ -183,15 +305,17 @@ def evaluate_case_deterministic(
     if not rationale:
         rs_failures.append("rationale is empty")
 
+    metric_pairs: set[tuple[str, str]] = set()
     for m in metrics:
         aid = m.get("ad_variant_id")
         sid = (m.get("scope") or {}).get("scope_id")
+        if aid and sid:
+            metric_pairs.add((str(aid), str(sid)))
         cand = cand_map.get((aid, sid))
         if cand is None:
             warnings.append(f"decision_metrics_json entry ({aid}, {sid}) not in case deliveries")
             continue
 
-        # Verify primary metric value & status
         p_obj = m.get("primary") or {}
         exp_p = round_display(cand.primary_value, 2)
         got_p = p_obj.get("value")
@@ -204,7 +328,6 @@ def evaluate_case_deterministic(
         elif exp_p is not None and (got_p is None or abs(float(got_p) - exp_p) > 0.05):
             rs_failures.append(f"Primary value mismatch for {aid}/{sid}: got {got_p}, expected {exp_p}")
 
-        # Verify secondary metric value, status, operator, limit, meets_limit
         s_obj = m.get("secondary") or {}
         exp_s = round_display(cand.secondary_value_pct, 2)
         got_s = s_obj.get("value")
@@ -229,33 +352,32 @@ def evaluate_case_deterministic(
         elif exp_s is not None and (got_s is None or abs(float(got_s) - exp_s) > 0.05):
             rs_failures.append(f"Secondary value mismatch for {aid}/{sid}: got {got_s}, expected {exp_s}")
 
-    # Verify comparisons_json IDs and proposed test pricing consistency
+    # Verify comparisons_json completeness, analyzed IDs, and required follow-ups
     valid_comp_ids = {ab.comparison_id for ab in evidence.ab_tests}
     try:
         unalloc_dec = Decimal(str(row.get("unallocated_budget_usd", "0")))
     except Exception:  # noqa: BLE001
         unalloc_dec = Decimal("-1")
 
+    has_proposed = False
     for comp in comparisons:
         st = comp.get("status")
         cid_ref = comp.get("comparison_id")
-        if st == "analyzed" and cid_ref and cid_ref not in valid_comp_ids:
-            rs_failures.append(f"Analyzed comparison_id {cid_ref} not found in ab_tests <= as_of")
-        if st == "proposed" and "estimated_cost_usd" in comp and "available_for_test_usd" in comp:
-            est_c = Decimal(str(comp["estimated_cost_usd"]))
-            avail_c = Decimal(str(comp["available_for_test_usd"]))
-            if abs(avail_c - unalloc_dec) > Decimal("0.01"):
-                rs_failures.append(
-                    f"Proposed test available_for_test_usd ({avail_c}) != unallocated_budget_usd ({unalloc_dec})"
-                )
-            if "fits_budget" in comp and bool(comp["fits_budget"]) != (est_c <= avail_c):
-                rs_failures.append(
-                    f"Proposed test fits_budget ({comp['fits_budget']}) disagrees with {est_c} <= {avail_c}"
-                )
+        if st == "analyzed":
+            if cid_ref and cid_ref not in valid_comp_ids:
+                rs_failures.append(f"Analyzed comparison_id {cid_ref} not found in ab_tests <= as_of")
+        elif st == "proposed":
+            has_proposed = True
+            rs_failures.extend(_validate_proposed_comparison(comp, unalloc_dec, request.question))
+
+    if "propose one follow-up" in request.question.lower() and not has_proposed:
+        rs_failures.append("Request explicitly asks to 'Propose one follow-up' but comparisons_json has no proposed entry")
 
     for rec in creative_recs:
         aid = rec.get("ad_variant_id")
-        if aid is not None and aid not in evidence.ads:
+        if isinstance(aid, str) and aid.strip().lower() in ("null", "none", ""):
+            rs_failures.append(f"creative_recommendations_json uses literal string '{aid}' instead of JSON null")
+        elif aid is not None and aid not in evidence.ads:
             r = store.get_reference_record(as_of=request.as_of, ad_id=str(aid))
             if r.get("ad") is None:
                 warnings.append(f"creative_recommendations_json references unknown ad_variant_id: {aid}")
@@ -280,26 +402,35 @@ def evaluate_case_deterministic(
         spend_by_scope[str(sid)] += amt
         spend_by_pair[(str(aid), str(sid))] += amt
 
-        sc = scope_map.get(str(sid))
+    # Require every funded pair to be a valid campaign ad in an eligible scope, with metrics reported
+    is_single_booking = "round the projected count down" in request.question.lower()
+    for (aid, sid), pair_amt in spend_by_pair.items():
+        if (aid, sid) not in metric_pairs:
+            rs_failures.append(f"Funded placement ({aid}, {sid}) missing from decision_metrics_json")
+
+        sc = scope_map.get(sid)
         if sc is None:
             dc_failures.append(f"Funded scope {sid} does not belong to {request.case_id}")
         elif not sc.eligible:
             dc_failures.append(f"Funded ineligible scope {sid}")
 
-        ad = evidence.ads.get(str(aid))
-        if ad is not None and ad.ad_source != "campaign":
+        ad = evidence.ads.get(aid)
+        if ad is None:
+            dc_failures.append(f"Funded ad_variant_id {aid} does not exist in case deliveries/ads")
+        elif ad.ad_source != "campaign":
             dc_failures.append(f"Funded non-campaign ({ad.ad_source}) ad {aid}")
 
-        # Check secondary compliance (skip per-placement secondary failure ONLY for account-wide fixed packages)
-        cand = cand_map.get((str(aid), str(sid)))
-        if cand is not None and not constraints.fixed_packages:
+        cand = cand_map.get((aid, sid))
+        if cand is None:
+            dc_failures.append(f"Funded pair ({aid}, {sid}) has no delivery evidence in {request.case_id}")
+        elif not constraints.fixed_packages or is_single_booking:
             if cand.meets_secondary_limit is not True:
                 dc_failures.append(
                     f"Funded {aid}/{sid} without passing secondary limit (meets_limit={cand.meets_secondary_limit}, status={cand.secondary_status})"
                 )
-            if cand.ad_limit_max_spend_usd is not None and amt > cand.ad_limit_max_spend_usd:
+            if cand.ad_limit_max_spend_usd is not None and pair_amt > cand.ad_limit_max_spend_usd:
                 dc_failures.append(
-                    f"Funded {aid}/{sid} (${amt}) exceeds ad_limit (${cand.ad_limit_max_spend_usd})"
+                    f"Funded {aid}/{sid} (${pair_amt}) exceeds ad_limit (${cand.ad_limit_max_spend_usd})"
                 )
 
     # Budget reconciliation
@@ -315,7 +446,7 @@ def evaluate_case_deterministic(
         if sc and sc.max_spend_usd is not None and sp > sc.max_spend_usd:
             dc_failures.append(f"Scope {sid} total spend (${sp}) exceeds scope cap (${sc.max_spend_usd})")
 
-    # Shared cap checks (from applied constraints)
+    # Shared cap checks
     for rule in constraints.shared_caps:
         shared_sp = Decimal("0")
         for (aid, sid), sp in spend_by_pair.items():
@@ -326,6 +457,59 @@ def evaluate_case_deterministic(
         if shared_sp > rule.max_spend_usd:
             dc_failures.append(
                 f"Shared cap exceeded: ${shared_sp} > ${rule.max_spend_usd} ({rule.source_note})"
+            )
+
+    # Standalone single-booking objective & exact-quote verification
+    dc_failures.extend(_independent_single_booking_check(evidence, candidates, spend_by_pair))
+
+    # Standalone check for trace-reported fixed packages (non-single-booking, e.g. case_293):
+    # Verify exact sum of chosen non-conflicting package legs and combined secondary rate
+    if constraints.fixed_packages and not is_single_booking:
+        opts = constraints.fixed_packages
+        n = len(opts)
+        matched_valid = False
+        best_feasible_obj: Optional[Decimal] = None
+        chosen_obj: Optional[Decimal] = None
+        for mask in range(1 << n):
+            sub = [opts[i] for i in range(n) if (mask >> i) & 1]
+            names = {o.option_name for o in sub}
+            if any(any(cf in names for cf in o.conflicts_with) for o in sub):
+                continue
+            sub_pairs: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+            sub_spend = Decimal("0")
+            sub_out = Decimal("0")
+            sub_snum = Decimal("0")
+            sub_sden = Decimal("0")
+            for o in sub:
+                for lg in o.legs:
+                    sub_pairs[(lg.ad_id, lg.scope_id)] += lg.spend_usd
+                    sub_spend += lg.spend_usd
+                    sub_out += lg.expected_outcomes
+                    sub_snum += lg.expected_sec_numerator
+                    sub_sden += lg.expected_sec_denominator
+            if sub_spend > request.budget_usd:
+                continue
+            if sub and sub_sden > Decimal("0"):
+                comb = (Decimal(100) * sub_snum) / sub_sden
+                if request.secondary_operator == "<=" and comb > request.secondary_limit_pct:
+                    continue
+                if request.secondary_operator == ">=" and comb < request.secondary_limit_pct:
+                    continue
+            if best_feasible_obj is None or sub_out > best_feasible_obj:
+                best_feasible_obj = sub_out
+            if dict(sub_pairs) == dict(spend_by_pair):
+                matched_valid = True
+                chosen_obj = sub_out
+        if not matched_valid:
+            dc_failures.append("Emitted allocations do not match any valid non-conflicting fixed package subset")
+        elif (
+            request.objective == "max_confirmed_outcomes"
+            and best_feasible_obj is not None
+            and chosen_obj is not None
+            and chosen_obj < best_feasible_obj
+        ):
+            dc_failures.append(
+                f"Suboptimal fixed-package selection: projected {chosen_obj} < optimum {best_feasible_obj}"
             )
 
     all_failures = ev_failures + rs_failures + dc_failures

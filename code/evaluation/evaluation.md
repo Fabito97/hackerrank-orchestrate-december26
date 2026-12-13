@@ -1,10 +1,10 @@
 # Independent Agent Evaluation Report
 
-- **Generated (UTC):** 2026-12-13T08:15:07Z
+- **Generated (UTC):** 2026-12-13T10:13:14Z
 - **Input Requests:** `dataset/marketing_requests.csv`
 - **Evaluated Output:** `output.csv`
 - **Total Cases Evaluated:** 500
-- **Summary:** **473 PASS** | **27 NEEDS_REVIEW** | **0 FAIL**
+- **Summary:** **500 PASS** | **0 NEEDS_REVIEW** | **0 FAIL**
 
 ## Per-Case Verdicts
 
@@ -139,14 +139,14 @@
 | `case_199` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_200` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_201` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_202` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_202` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_205` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_207` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_208` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_209` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_210` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_211` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_212` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: compute_allocation_plan |
+| `case_212` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_213` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_214` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_215` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -158,7 +158,7 @@
 | `case_222` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_224` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_225` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_226` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_226` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_227` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_228` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_229` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -173,7 +173,7 @@
 | `case_240` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_241` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_242` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_243` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_243` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_244` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_245` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_246` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -182,15 +182,15 @@
 | `case_250` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_251` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_253` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_254` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: ad_128_limits |
+| `case_254` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_255` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_256` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: ad_limits |
-| `case_257` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: inspect_creative(ad_63) |
+| `case_256` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
+| `case_257` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_258` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_260` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_261` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_263` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_264` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: ad_limits |
+| `case_264` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_265` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_266` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_267` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -222,7 +222,7 @@
 | `case_302` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_303` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_304` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_305` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: inspect_creative (ad_213); Unverified source_id in evidence_refs_json: inspect_creative (ad_212) |
+| `case_305` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_306` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_307` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_308` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -231,9 +231,9 @@
 | `case_312` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_313` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_314` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_315` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_315` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_316` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_317` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: creative_recommendations_json references unknown ad_variant_id: null |
+| `case_317` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_318` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_319` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_320` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -244,16 +244,16 @@
 | `case_327` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_328` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_329` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_330` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED CANDIDATES |
+| `case_330` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_331` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_332` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_333` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_334` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: ad-limit_280, ad-limit_281 |
+| `case_334` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_335` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_336` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_337` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_339` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
-| `case_340` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_339` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
+| `case_340` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_342` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_343` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_346` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -291,8 +291,8 @@
 | `case_385` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_386` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_387` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_388` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: inspect_creative (ad_216) |
-| `case_389` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_388` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
+| `case_389` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_390` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_391` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_392` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -304,7 +304,7 @@
 | `case_398` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_399` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_400` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_401` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: campaign_10_brief |
+| `case_401` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_402` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_404` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_406` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -318,7 +318,7 @@
 | `case_415` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_416` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_417` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_418` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: compute_allocation_plan |
+| `case_418` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_419` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_421` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_422` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -343,7 +343,7 @@
 | `case_443` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_444` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_446` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_447` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_447` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_448` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_449` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_450` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -359,10 +359,10 @@
 | `case_460` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_461` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_462` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_463` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: reconciled_candidates |
+| `case_463` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_464` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_465` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_466` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_466` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_467` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_468` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_469` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -387,7 +387,7 @@
 | `case_492` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_494` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_495` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_497` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_497` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_498` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_499` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_500` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -405,7 +405,7 @@
 | `case_517` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_518` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_519` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_520` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: ad_limits |
+| `case_520` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_521` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_522` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_523` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -418,9 +418,9 @@
 | `case_533` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_534` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_535` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_536` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: inspection_2026-10-23 |
+| `case_536` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_537` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_538` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: RECONCILED_CANDIDATES |
+| `case_538` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_539` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_541` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_542` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
@@ -500,7 +500,7 @@
 | `case_627` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_628` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_629` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
-| `case_631` | **NEEDS_REVIEW** | PASS | PASS | PASS | Warnings: Unverified source_id in evidence_refs_json: campaign_brief |
+| `case_631` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_632` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_634` | **PASS** | PASS | PASS | PASS | All independent checks passed. |
 | `case_635` | **PASS** | PASS | PASS | PASS | All independent checks passed. |

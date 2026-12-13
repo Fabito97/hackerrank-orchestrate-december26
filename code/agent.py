@@ -59,10 +59,11 @@ STRICT RULES:
    - Creative or audience exclusions explicitly stated in prose (pass via `excluded_placements`).
    - Single-block constraints ("run one more $X block" -> set `max_single_block_only: true`).
 3. If the case mentions a specific external/peer delivery or ad ID not in the preloaded candidates, call `get_reference_record`.
-4. Call `inspect_creative` ONLY when visual/media content could change eligibility/approval (e.g., an ad_limit or question requires a specific object/scene/text in a served window) OR when the request asks for a creative edit, timestamped opening-shot test, or new creative brief. Never guess what appears in an image or video from filenames or segment click counts alone. If visual inspection shows an ad fails a required placement condition, block it via `excluded_placements` in `compute_allocation_plan`.
-5. ALWAYS call `compute_allocation_plan` with any extracted constraints to get the exact, verified dollar allocations and unallocated budget.
-6. If the request asks to price a proposed future test against remaining budget or a deadline, call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, `fits_budget` (and `fits_deadline` if applicable) in the `proposed` entry of `comparisons`.
-7. Once you have the verified plan, reply with a single JSON object (no markdown fences) with these keys:
+4. Call `inspect_creative` ONLY when visual/media content could change eligibility/approval (e.g., `governing_ad_limit.reason` or `request.question` requires a specific object/scene/text in a served window) OR when the request asks for a creative edit, timestamped opening-shot test, or new creative brief. ALWAYS use `governing_ad_limit` (NEVER `superseded_ad_limits` or `future_ad_limits`) when formulating your inspection question and deciding eligibility. If visual inspection does not confirm compliance with `governing_ad_limit`, block that placement via `excluded_placements` in `compute_allocation_plan`.
+5. ALWAYS call `compute_allocation_plan` with any extracted constraints to get the exact, verified dollar allocations and unallocated budget. Your rationale MUST strictly match the allocations returned by `compute_allocation_plan`.
+6. If the request asks to propose a follow-up test or comparison (even if remaining budget is $0 or unaffordable), you MUST include a `status: "proposed"` entry in `comparisons` with `comparison_id: null`, `arms` (2+ strings), `varied` (1+ strings), `held_fixed` (1+ strings), and `decision_rule` (covering both primary and secondary metrics). If the request gives test prices/timing, call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, `fits_budget` (and `fits_deadline` if applicable).
+7. In `extra_evidence_refs`, cite ONLY actual dataset record IDs (e.g., `ad-limit_819`, `video-segment_559`, `ab-test_01`) — one ID per entry, NEVER internal tool names like `RECONCILED_CANDIDATES` or `compute_allocation_plan`.
+8. Once you have the verified plan, reply with a single JSON object (no markdown fences) with these keys:
    {
      "rationale": "Concise explanation answering every part of the client's question, citing exact numbers and what could change the plan.",
      "creative_recommendations": [
@@ -108,12 +109,15 @@ def extract_json_object(text: str) -> Optional[dict[str, Any]]:
 class UsageTracker:
     """Thread-safe collector for token and cost usage across all LLM calls in a run."""
 
-    def __init__(self, log_path: Optional[Path | str] = None) -> None:
+    def __init__(self, log_path: Optional[Path | str] = None, run_id: str = "default") -> None:
         self.records: list[LLMUsageRecord] = []
         self.log_path = Path(log_path) if log_path else None
+        self.run_id = run_id
         self._lock = threading.Lock()
 
     def record(self, rec: LLMUsageRecord) -> None:
+        if rec.run_id == "default" and self.run_id != "default":
+            rec.run_id = self.run_id
         with self._lock:
             self.records.append(rec)
             if self.log_path is not None:
@@ -260,6 +264,25 @@ class AllocationAgent:
             )
             ab_section = f"\nCOMPLETED A/B COMPARISONS (as_of <= {req.as_of.isoformat()}):\n{json.dumps(preloaded_ab, ensure_ascii=False)}\n"
 
+        visual_cue_words = ("footage", "caption", "visible", "side profile", "meal", "table", "opening shot", "frame", "video", "image")
+        needs_visual_approval = any(
+            any(w in (lim.reason or "").lower() for w in visual_cue_words)
+            for lim in evidence.ad_limits
+        )
+        visual_reminder = (
+            "\nMANDATORY VISUAL APPROVAL CHECK: `governing_ad_limit.reason` specifies a visual/creative requirement. "
+            "You MUST call `inspect_creative` on EACH candidate's delivered video window (using its `video_segments` start_ms/end_ms) "
+            "against `governing_ad_limit.reason` BEFORE calling `compute_allocation_plan`, and exclude any ad whose delivered footage does NOT satisfy the signed governing requirement!\n"
+            if needs_visual_approval
+            else ""
+        )
+        price_reminder = (
+            "\nMANDATORY TEST PRICING CHECK: The client question specifies test arm/setup prices. "
+            "You MUST call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, and `fits_budget` in the `proposed` entry of `comparisons`.\n"
+            if re.search(r"\$\d+(?:\.\d+)?\s*(?:per arm|each|setup|fee)", req.question.lower())
+            else ""
+        )
+
         initial_prompt = (
             f"CASE_ID: {req.case_id}\n"
             f"CAMPAIGN_ID: {req.campaign_id}\n"
@@ -271,7 +294,9 @@ class AllocationAgent:
             f"OUTCOME_VALUE_USD: {req.outcome_value_usd}\n"
             f"INCENTIVE_COST_USD: {req.incentive_cost_usd}\n"
             f"SECONDARY_METRIC: {req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct}%\n\n"
-            f"CLIENT QUESTION:\n{req.question}\n\n"
+            f"CLIENT QUESTION:\n{req.question}\n"
+            f"{visual_reminder}"
+            f"{price_reminder}\n"
             f"CAMPAIGN BRIEF ({evidence.brief_path}):\n{evidence.brief_text or 'N/A'}\n\n"
             f"RECONCILED CANDIDATES (as_of <= {req.as_of.isoformat()}):\n{json.dumps(preloaded_cands, ensure_ascii=False)}\n"
             f"{ab_section}"
@@ -343,12 +368,72 @@ class AllocationAgent:
             toolbox.last_assessments, toolbox.last_candidates = reconcile_case(
                 evidence, toolbox.active_constraints
             )
+            from tools import derive_single_booking_packages
+            auto_pkgs = derive_single_booking_packages(evidence, toolbox.last_candidates)
+            if auto_pkgs:
+                toolbox.active_constraints.fixed_packages = auto_pkgs
             toolbox.locked_plan = build_plan(
                 evidence, toolbox.last_candidates, toolbox.active_constraints
             )
 
         locked_plan = toolbox.locked_plan
         parsed = extract_json_object(final_text)
+
+        # If the request explicitly asks for a follow-up proposal and the model omitted a valid proposed comparison, retry once!
+        needs_followup = "propose one follow-up" in req.question.lower()
+        def _has_valid_proposed(p_obj: Optional[dict[str, Any]]) -> bool:
+            if not p_obj or not isinstance(p_obj.get("comparisons"), list):
+                return False
+            for c in p_obj["comparisons"]:
+                if (
+                    isinstance(c, dict)
+                    and c.get("status") == "proposed"
+                    and isinstance(c.get("arms"), list)
+                    and len(c["arms"]) >= 2
+                    and isinstance(c.get("varied"), list)
+                    and len(c["varied"]) >= 1
+                    and isinstance(c.get("held_fixed"), list)
+                    and len(c["held_fixed"]) >= 1
+                    and isinstance(c.get("decision_rule"), str)
+                    and c["decision_rule"].strip()
+                ):
+                    return True
+            return False
+
+        if needs_followup and not _has_valid_proposed(parsed):
+            correction = self._call_interaction(
+                case_id=req.case_id,
+                stage="agent_followup_correction",
+                input_payload=(
+                    "Your JSON response omitted a complete `status: \"proposed\"` entry in `comparisons` "
+                    "even though the client explicitly asked to propose one follow-up test. "
+                    "Return the complete JSON object again, adding a `status: \"proposed\"` comparison with "
+                    "`comparison_id: null`, `arms` (list of 2 strings), `varied` (list of strings), "
+                    "`held_fixed` (list of strings), `decision_rule` (covering both primary and secondary metrics), "
+                    "and pricing/timing fields if specified in the request."
+                ),
+                previous_interaction_id=interaction.id,
+            )
+            retry_parsed = extract_json_object(getattr(correction, "output_text", "") or "")
+            if retry_parsed:
+                parsed = retry_parsed
+
+        # Build exact valid record ID set for record-level citation validation (not prefix-only!)
+        valid_record_ids: set[str] = {req.case_id, req.campaign_id}
+        if evidence.brief_path:
+            valid_record_ids.add(evidence.brief_path)
+            valid_record_ids.add(Path(evidence.brief_path).name)
+        valid_record_ids.update(s.scope_id for s in evidence.scopes)
+        valid_record_ids.update(evidence.ads.keys())
+        valid_record_ids.update(ad.media_path for ad in evidence.ads.values() if ad.media_path)
+        valid_record_ids.update(lim.limit_id for lim in evidence.ad_limits)
+        valid_record_ids.update(d.delivery_id for d in evidence.deliveries)
+        valid_record_ids.update(o.report_id for o in evidence.outcome_reports)
+        valid_record_ids.update(s.report_id for s in evidence.secondary_reports)
+        valid_record_ids.update(ab.comparison_id for ab in evidence.ab_tests)
+        valid_record_ids.update(ab.arm_id for ab in evidence.ab_tests)
+        valid_record_ids.update(v.segment_report_id for v in evidence.video_segments)
+
         if parsed:
             if isinstance(parsed.get("rationale"), str) and parsed["rationale"].strip():
                 locked_plan.rationale = parsed["rationale"].strip()
@@ -364,6 +449,27 @@ class AllocationAgent:
             if isinstance(parsed.get("comparisons"), list):
                 comps = [x for x in parsed["comparisons"] if isinstance(x, dict)]
                 if toolbox.last_test_pricing:
+                    # Always lock available_for_test_usd and fits_budget to the final locked_plan's unallocated budget
+                    locked_avail = float(locked_plan.unallocated_budget_usd)
+                    est_cost = float(toolbox.last_test_pricing["estimated_cost_usd"])
+                    reconciled_pricing = dict(toolbox.last_test_pricing)
+                    reconciled_pricing["available_for_test_usd"] = locked_avail
+                    reconciled_pricing["fits_budget"] = est_cost <= locked_avail
+                else:
+                    reconciled_pricing = None
+                    m_arm = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:per arm|each arm|a arm)", req.question.lower())
+                    if m_arm:
+                        arm_c = float(m_arm.group(1))
+                        m_fee = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:setup|one-time|fee)", req.question.lower())
+                        fee_c = float(m_fee.group(1)) if m_fee else 0.0
+                        est_cost = round(2.0 * arm_c + fee_c, 2)
+                        locked_avail = float(locked_plan.unallocated_budget_usd)
+                        reconciled_pricing = {
+                            "estimated_cost_usd": est_cost,
+                            "available_for_test_usd": locked_avail,
+                            "fits_budget": est_cost <= locked_avail,
+                        }
+                if reconciled_pricing:
                     for comp in comps:
                         if comp.get("status") == "proposed":
                             for k in (
@@ -372,29 +478,43 @@ class AllocationAgent:
                                 "fits_budget",
                                 "fits_deadline",
                             ):
-                                if k in toolbox.last_test_pricing and k not in comp:
-                                    comp[k] = toolbox.last_test_pricing[k]
+                                if k in reconciled_pricing:
+                                    comp[k] = reconciled_pricing[k]
                             break
                 locked_plan.comparisons = comps
             if isinstance(parsed.get("extra_evidence_refs"), list):
                 existing_ids = {r.source_id for r in locked_plan.evidence_refs}
-                valid_prefixes = (
-                    "case_", "campaign_", "scope_", "ad_", "ad-limit_", "delivery_",
-                    "outcome-report_", "secondary-report_", "ab-test_", "arm_",
-                    "video-segment_", "media/", "dataset/",
-                )
                 for item in parsed["extra_evidence_refs"]:
                     if (
                         isinstance(item, dict)
                         and isinstance(item.get("source_id"), str)
                         and isinstance(item.get("detail"), str)
                     ):
-                        sid = item["source_id"].strip()
-                        if sid and sid not in existing_ids and sid.startswith(valid_prefixes):
-                            locked_plan.evidence_refs.append(
-                                EvidenceRef(source_id=sid, detail=item["detail"])
-                            )
-                            existing_ids.add(sid)
+                        # Split comma-joined IDs (e.g. "ad-limit_280, ad-limit_281") and validate each record
+                        for raw_sid in item["source_id"].split(","):
+                            sid = raw_sid.strip()
+                            if not sid or sid in existing_ids:
+                                continue
+                            if sid in valid_record_ids:
+                                locked_plan.evidence_refs.append(
+                                    EvidenceRef(source_id=sid, detail=item["detail"])
+                                )
+                                existing_ids.add(sid)
+                            elif sid.startswith(("delivery_", "ad_", "scope_")):
+                                # Verify external peer/historical reference exists by as_of
+                                ref_kw = {}
+                                if sid.startswith("delivery_"):
+                                    ref_kw["delivery_id"] = sid
+                                elif sid.startswith("ad_"):
+                                    ref_kw["ad_id"] = sid
+                                else:
+                                    ref_kw["scope_id"] = sid
+                                ext = store.get_reference_record(as_of=req.as_of, **ref_kw)
+                                if any(ext.get(k) is not None for k in ("delivery", "ad", "scope")):
+                                    locked_plan.evidence_refs.append(
+                                        EvidenceRef(source_id=sid, detail=item["detail"])
+                                    )
+                                    existing_ids.add(sid)
 
         return (
             toolbox.last_assessments,

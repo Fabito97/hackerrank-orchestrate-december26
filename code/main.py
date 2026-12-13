@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -13,14 +15,17 @@ CODE_DIR = Path(__file__).resolve().parent
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
-from agent import AllocationAgent, DEFAULT_MODEL, UsageTracker
+from agent import AllocationAgent, DEFAULT_MODEL, SYSTEM_INSTRUCTION, UsageTracker
 from allocation import build_plan
 from creative import CreativeInspector
 from evidence import DatasetStore, load_requests
 from measurement import reconcile_case
 from models import AllocationConstraints, MarketingRequest, PlanResult
-from traces import load_plan_from_trace, write_case_trace
+from tools import derive_single_booking_packages
+from traces import compute_input_fingerprint, load_plan_from_trace, write_case_trace
 from writer import write_output_csv
+
+PROMPT_HASH = hashlib.sha256(SYSTEM_INSTRUCTION.encode("utf-8")).hexdigest()[:16]
 
 
 def recommend_case(
@@ -28,14 +33,28 @@ def recommend_case(
     store: DatasetStore,
     trace_dir: Optional[Path | str] = None,
     agent: Optional[AllocationAgent] = None,
+    run_id: str = "default",
 ) -> PlanResult:
     """Single-case recommendation API shared by sample tests and scored runs."""
     evidence = store.fetch_case_evidence(request)
+    use_llm = agent is not None
+    model_name = agent.model if agent is not None else "deterministic"
+    fp = compute_input_fingerprint(
+        request=request,
+        brief_text=evidence.brief_text,
+        model=model_name,
+        use_llm=use_llm,
+        prompt_hash=PROMPT_HASH if use_llm else "",
+    )
+
     if agent is not None:
         assessments, candidates, plan, tool_calls, constraints = agent.run_case(evidence, store)
     else:
         constraints = AllocationConstraints()
         assessments, candidates = reconcile_case(evidence, constraints)
+        auto_pkgs = derive_single_booking_packages(evidence, candidates)
+        if auto_pkgs:
+            constraints.fixed_packages = auto_pkgs
         plan = build_plan(evidence, candidates, constraints)
         tool_calls = []
 
@@ -48,6 +67,8 @@ def recommend_case(
             plan,
             tool_calls=tool_calls,
             constraints=constraints,
+            input_fingerprint=fp,
+            run_id=run_id,
         )
     return plan
 
@@ -63,15 +84,18 @@ def run_batch(
     max_turns: int = 6,
     workers: int = 1,
     resume: bool = False,
+    allow_legacy_resume: bool = False,
+    run_id: Optional[str] = None,
 ) -> list[tuple[MarketingRequest, PlanResult]]:
     """Run the recommendation API over a CSV of requests and write output_csv."""
     requests = load_requests(input_csv)
     if case_ids is not None:
         requests = [r for r in requests if r.case_id in case_ids]
 
+    active_run_id = run_id or datetime.now(timezone.utc).strftime("run_%Y%m%dT%H%M%SZ")
     usage_log = Path(trace_dir) / "usage.jsonl" if trace_dir is not None else None
     cache_path = Path(trace_dir) / "media_cache.json" if trace_dir is not None else None
-    tracker = UsageTracker(log_path=usage_log)
+    tracker = UsageTracker(log_path=usage_log, run_id=active_run_id)
     inspector = CreativeInspector(dataset_dir=dataset_dir, cache_path=cache_path)
     agent = (
         AllocationAgent(
@@ -89,16 +113,31 @@ def run_batch(
     pending_requests: list[MarketingRequest] = []
 
     if resume and trace_dir is not None:
-        for req in requests:
-            cached_plan = load_plan_from_trace(trace_dir, req.case_id)
-            if cached_plan is not None:
-                ordered_results[req.case_id] = (req, cached_plan)
-            else:
-                pending_requests.append(req)
+        with DatasetStore(dataset_dir=dataset_dir) as check_store:
+            for req in requests:
+                _, brief_text = check_store.get_brief(req.campaign_id)
+                fp = compute_input_fingerprint(
+                    request=req,
+                    brief_text=brief_text,
+                    model=model if use_llm else "deterministic",
+                    use_llm=use_llm,
+                    prompt_hash=PROMPT_HASH if use_llm else "",
+                )
+                cached_plan = load_plan_from_trace(
+                    trace_dir,
+                    req.case_id,
+                    expected_fingerprint=fp,
+                    expected_request=req,
+                    allow_legacy=allow_legacy_resume,
+                )
+                if cached_plan is not None:
+                    ordered_results[req.case_id] = (req, cached_plan)
+                else:
+                    pending_requests.append(req)
         if ordered_results:
             print(
                 f"Resumed {len(ordered_results)}/{total} completed cases from {trace_dir}; "
-                f"{len(pending_requests)} remaining.",
+                f"{len(pending_requests)} remaining (run_id={active_run_id}).",
                 flush=True,
             )
     else:
@@ -109,7 +148,9 @@ def run_batch(
     if workers <= 1 or len(pending_requests) <= 1:
         with DatasetStore(dataset_dir=dataset_dir) as store:
             for req in pending_requests:
-                plan = recommend_case(req, store, trace_dir=trace_dir, agent=agent)
+                plan = recommend_case(
+                    req, store, trace_dir=trace_dir, agent=agent, run_id=active_run_id
+                )
                 ordered_results[req.case_id] = (req, plan)
                 done_count += 1
                 print(
@@ -119,9 +160,10 @@ def run_batch(
                 )
     else:
         def _process_one(req: MarketingRequest) -> tuple[MarketingRequest, PlanResult]:
-            # Each worker thread opens its own read-only SQLite connections
             with DatasetStore(dataset_dir=dataset_dir) as local_store:
-                plan = recommend_case(req, local_store, trace_dir=trace_dir, agent=agent)
+                plan = recommend_case(
+                    req, local_store, trace_dir=trace_dir, agent=agent, run_id=active_run_id
+                )
                 return (req, plan)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -193,7 +235,17 @@ def main() -> None:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Skip cases that already have a valid trace in --trace-dir and reload their saved plan.",
+        help="Skip cases that already have a valid fingerprinted trace in --trace-dir.",
+    )
+    parser.add_argument(
+        "--allow-legacy-resume",
+        action="store_true",
+        help="Allow --resume to reuse legacy traces without input_fingerprint (only if request fields match).",
+    )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Optional explicit run identifier for usage.jsonl isolation.",
     )
     args = parser.parse_args()
 
@@ -213,6 +265,8 @@ def main() -> None:
         max_turns=args.max_turns,
         workers=args.workers,
         resume=args.resume,
+        allow_legacy_resume=args.allow_legacy_resume,
+        run_id=args.run_id,
     )
     print(f"Generated {len(results)} plans -> {args.output}")
 

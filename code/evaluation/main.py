@@ -91,6 +91,7 @@ def write_usage_report_md(
     output_path: Path,
     num_requests: int,
     rerun_command: str,
+    run_id: Optional[str] = None,
 ) -> None:
     """Aggregate token and cost metrics from usage.jsonl into evaluation/usage_report.md."""
     records: list[dict[str, Any]] = []
@@ -100,7 +101,10 @@ def write_usage_report_md(
                 line = line.strip()
                 if line:
                     try:
-                        records.append(json.loads(line))
+                        rec = json.loads(line)
+                        if run_id and rec.get("run_id") != run_id:
+                            continue
+                        records.append(rec)
                     except json.JSONDecodeError:
                         continue
 
@@ -148,10 +152,14 @@ def write_usage_report_md(
     tot_ret = sum(v["retries"] for v in by_model.values())
     tot_cost = sum(v["cost_usd"] for v in by_model.values())
 
+    models_used = sorted({mod for _, mod in by_model.keys()})
+    routing_note = ", ".join(f"`{m}`" for m in models_used) if models_used else "none"
     lines: list[str] = [
         "# Token Usage and Cost Analysis",
         "",
         f"- **Generated (UTC):** {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        f"- **Run ID Filter:** `{run_id or 'all_records_in_run_ledger'}`",
+        f"- **Models Used:** {routing_note}",
         f"- **Requests in Run:** {num_requests}",
         f"- **Total Model Calls:** {tot_calls} (retries: {tot_ret})",
         f"- **Total Tokens:** {tot_tok:,} (avg **{tot_tok / denom:,.1f}** tokens/request)",
@@ -218,6 +226,7 @@ def run_evaluation(
     case_ids: Optional[set[str]] = None,
     llm_review: bool = False,
     model: str = DEFAULT_MODEL,
+    run_id: Optional[str] = None,
 ) -> list[CaseVerdict]:
     """Run independent evaluation over output_csv and write evaluation.md and usage_report.md."""
     requests = load_requests(input_csv)
@@ -303,8 +312,9 @@ def run_evaluation(
         num_requests=len(requests),
         rerun_command=(
             f"python code/main.py --input {input_csv} --output {output_csv} "
-            f"--trace-dir {trace_dir or 'code/traces'} --model {model}"
+            f"--trace-dir {trace_dir or 'code/traces'} --workers 3 --resume"
         ),
+        run_id=run_id,
     )
     return verdicts
 

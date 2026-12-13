@@ -249,28 +249,56 @@ def _reconcile_delivery(
     )
 
 
-def _active_ad_limit(
+def classify_ad_limits(
     limits: list[AdLimitRecord],
-    as_of_limit_date,
-) -> tuple[Optional[Decimal], list[str]]:
+    operating_date,
+) -> tuple[Optional[AdLimitRecord], list[AdLimitRecord], list[AdLimitRecord]]:
+    """Separate governing active limit, superseded limits, and future-effective limits.
+
+    Never falls back to a future-effective limit when no active limit applies.
+    """
     if not limits:
-        return None, []
+        return None, [], []
     applicable = [
         lim
         for lim in limits
-        if lim.effective_on is None or lim.effective_on <= as_of_limit_date
+        if lim.effective_on is None or lim.effective_on <= operating_date
     ]
-    pool = applicable if applicable else limits
+    future = [
+        lim
+        for lim in limits
+        if lim.effective_on is not None and lim.effective_on > operating_date
+    ]
+    if not applicable:
+        return None, [], sorted(
+            future, key=lambda l: (l.effective_on or l.reported_on, _report_sort_key(l.limit_id))
+        )
     ordered = sorted(
-        pool,
+        applicable,
         key=lambda lim: (
             lim.effective_on or lim.reported_on,
             lim.reported_on,
             _report_sort_key(lim.limit_id),
         ),
     )
-    governing = ordered[-1]
-    return governing.max_spend_usd, [lim.limit_id for lim in ordered]
+    return ordered[-1], ordered[:-1], sorted(
+        future, key=lambda l: (l.effective_on or l.reported_on, _report_sort_key(l.limit_id))
+    )
+
+
+def _active_ad_limit(
+    limits: list[AdLimitRecord],
+    as_of_limit_date,
+) -> tuple[Optional[Decimal], list[str], Optional[str], bool]:
+    governing, superseded, future = classify_ad_limits(limits, as_of_limit_date)
+    if governing is None:
+        return None, [], None, bool(future)
+    return (
+        governing.max_spend_usd,
+        [governing.limit_id],
+        governing.limit_id,
+        False,
+    )
 
 
 def _check_secondary_limit(
@@ -463,7 +491,7 @@ def reconcile_case(
                 agent_exclusions.append(f"agent_excluded:{ex.reason}")
 
         # --- Caps & eligibility ---
-        ad_limit_cap, ad_limit_ids = _active_ad_limit(
+        ad_limit_cap, ad_limit_ids, gov_limit_id, future_only = _active_ad_limit(
             limits_by_pair.get((scope_id, ad_id), []), req.decision_deadline
         )
         caps = [c for c in (scope.max_spend_usd, ad_limit_cap) if c is not None]
@@ -474,6 +502,8 @@ def reconcile_case(
             exclusion_reasons.append(f"non_campaign_ad ({ad_source})")
         if not scope.eligible:
             exclusion_reasons.append("ineligible_scope")
+        if future_only:
+            exclusion_reasons.append("future_only_ad_limit")
         if effective_cap is not None and effective_cap <= Decimal("0"):
             exclusion_reasons.append("zero_spend_cap")
         if primary_status != "confirmed":
@@ -496,6 +526,8 @@ def reconcile_case(
                 scope_max_spend_usd=scope.max_spend_usd,
                 ad_limit_max_spend_usd=ad_limit_cap,
                 ad_limit_ids=ad_limit_ids,
+                governing_ad_limit_id=gov_limit_id,
+                ad_limit_future_only=future_only,
                 effective_cap_usd=effective_cap,
                 total_spend_usd=total_spend,
                 qualifying_outcomes=total_outcomes,

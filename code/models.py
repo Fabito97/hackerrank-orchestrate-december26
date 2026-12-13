@@ -248,6 +248,8 @@ class Candidate(BaseModel):
     scope_max_spend_usd: Optional[Decimal] = None
     ad_limit_max_spend_usd: Optional[Decimal] = None
     ad_limit_ids: list[str] = Field(default_factory=list)
+    governing_ad_limit_id: Optional[str] = None
+    ad_limit_future_only: bool = False
     effective_cap_usd: Optional[Decimal] = None
     total_spend_usd: Decimal = Decimal("0")
     qualifying_outcomes: Optional[int] = None
@@ -291,6 +293,7 @@ class ToolCallTrace(BaseModel):
 
 
 class LLMUsageRecord(BaseModel):
+    run_id: str = "default"
     case_id: str
     stage: str
     provider: str = "google"
