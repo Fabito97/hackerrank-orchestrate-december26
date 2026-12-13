@@ -19,7 +19,7 @@ from creative import CreativeInspector
 from evidence import DatasetStore, load_requests
 from measurement import reconcile_case
 from models import AllocationConstraints, MarketingRequest, PlanResult
-from traces import write_case_trace
+from traces import load_plan_from_trace, write_case_trace
 from writer import write_output_csv
 
 
@@ -62,6 +62,7 @@ def run_batch(
     model: str = DEFAULT_MODEL,
     max_turns: int = 6,
     workers: int = 1,
+    resume: bool = False,
 ) -> list[tuple[MarketingRequest, PlanResult]]:
     """Run the recommendation API over a CSV of requests and write output_csv."""
     requests = load_requests(input_csv)
@@ -83,15 +84,40 @@ def run_batch(
         else None
     )
 
-    if workers <= 1 or len(requests) <= 1:
-        results: list[tuple[MarketingRequest, PlanResult]] = []
-        with DatasetStore(dataset_dir=dataset_dir) as store:
-            for req in requests:
-                plan = recommend_case(req, store, trace_dir=trace_dir, agent=agent)
-                results.append((req, plan))
-    else:
-        ordered_results: dict[str, tuple[MarketingRequest, PlanResult]] = {}
+    total = len(requests)
+    ordered_results: dict[str, tuple[MarketingRequest, PlanResult]] = {}
+    pending_requests: list[MarketingRequest] = []
 
+    if resume and trace_dir is not None:
+        for req in requests:
+            cached_plan = load_plan_from_trace(trace_dir, req.case_id)
+            if cached_plan is not None:
+                ordered_results[req.case_id] = (req, cached_plan)
+            else:
+                pending_requests.append(req)
+        if ordered_results:
+            print(
+                f"Resumed {len(ordered_results)}/{total} completed cases from {trace_dir}; "
+                f"{len(pending_requests)} remaining.",
+                flush=True,
+            )
+    else:
+        pending_requests = list(requests)
+
+    done_count = len(ordered_results)
+
+    if workers <= 1 or len(pending_requests) <= 1:
+        with DatasetStore(dataset_dir=dataset_dir) as store:
+            for req in pending_requests:
+                plan = recommend_case(req, store, trace_dir=trace_dir, agent=agent)
+                ordered_results[req.case_id] = (req, plan)
+                done_count += 1
+                print(
+                    f"[{done_count}/{total}] {req.case_id} done "
+                    f"(allocs={len(plan.allocations)}, unalloc=${plan.unallocated_budget_usd})",
+                    flush=True,
+                )
+    else:
         def _process_one(req: MarketingRequest) -> tuple[MarketingRequest, PlanResult]:
             # Each worker thread opens its own read-only SQLite connections
             with DatasetStore(dataset_dir=dataset_dir) as local_store:
@@ -99,13 +125,18 @@ def run_batch(
                 return (req, plan)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(_process_one, req): req.case_id for req in requests}
+            futures = {pool.submit(_process_one, req): req.case_id for req in pending_requests}
             for fut in as_completed(futures):
                 req, plan = fut.result()
                 ordered_results[req.case_id] = (req, plan)
+                done_count += 1
+                print(
+                    f"[{done_count}/{total}] {req.case_id} done "
+                    f"(allocs={len(plan.allocations)}, unalloc=${plan.unallocated_budget_usd})",
+                    flush=True,
+                )
 
-        results = [ordered_results[r.case_id] for r in requests]
-
+    results = [ordered_results[r.case_id] for r in requests]
     write_output_csv(results, output_csv)
     return results
 
@@ -159,6 +190,11 @@ def main() -> None:
         default=1,
         help="Number of concurrent worker threads for batch runs (default: 1)",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip cases that already have a valid trace in --trace-dir and reload their saved plan.",
+    )
     args = parser.parse_args()
 
     selected = (
@@ -176,6 +212,7 @@ def main() -> None:
         model=args.model,
         max_turns=args.max_turns,
         workers=args.workers,
+        resume=args.resume,
     )
     print(f"Generated {len(results)} plans -> {args.output}")
 

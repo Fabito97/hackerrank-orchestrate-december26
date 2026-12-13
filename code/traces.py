@@ -58,3 +58,18 @@ def write_case_trace(
         encoding="utf-8",
     )
     return trace_path
+
+
+def load_plan_from_trace(trace_dir: Path | str, case_id: str) -> Optional[PlanResult]:
+    """Reload a previously completed PlanResult from code/traces/<case_id>.json if valid."""
+    trace_path = Path(trace_dir) / f"{case_id}.json"
+    if not trace_path.exists():
+        return None
+    try:
+        data = json.loads(trace_path.read_text(encoding="utf-8"))
+        plan_data = data.get("plan")
+        if not isinstance(plan_data, dict):
+            return None
+        return PlanResult.model_validate(plan_data)
+    except Exception:  # noqa: BLE001
+        return None
