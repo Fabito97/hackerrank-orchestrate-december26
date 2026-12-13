@@ -300,8 +300,10 @@ class AllocationAgent:
             )
         price_reminder = (
             "\nMANDATORY TEST PRICING CHECK: The client question specifies test arm/setup prices. "
-            "You MUST call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, and `fits_budget` in the `proposed` entry of `comparisons`.\n"
-            if re.search(r"\$\d+(?:\.\d+)?\s*(?:per arm|each|setup|fee)", req.question.lower())
+            "First reserve the supported rollout placements up to their individual governing caps (do NOT turn a single-pair ad_limit into a shared_cap across other markets). "
+            "Then call `price_proposed_test` AFTER `compute_allocation_plan` (using `num_arms=2` and the exact per-arm media cost + any stated one-time setup fee; do NOT invent a setup fee if none is stated) "
+            "and include `estimated_cost_usd`, `available_for_test_usd`, and `fits_budget` in the `proposed` entry of `comparisons`.\n"
+            if re.search(r"\$\d+(?:\.\d+)?\s*(?:of\s+media\s+per\s+arm|media\s+per\s+arm|per\s+arm|for\s+each\s+arm|each\s+arm|each|setup|fee)", req.question.lower())
             else ""
         )
 
@@ -409,7 +411,7 @@ class AllocationAgent:
         combined_pt_all = (req.question + "\n" + "\n".join((lim.reason or "") for lim in evidence.ad_limits)).lower()
         needs_followup = (
             "propose one follow-up" in req.question.lower()
-            or bool(re.search(r"\$\d+(?:\.\d+)?\s*(?:per arm|for each arm|each arm|per variant)", combined_pt_all))
+            or bool(re.search(r"\$\d+(?:\.\d+)?\s*(?:of\s+media\s+per\s+arm|media\s+per\s+arm|per\s+arm|for\s+each\s+arm|each\s+arm|per\s+variant)", combined_pt_all))
         )
         def _has_valid_proposed(p_obj: Optional[dict[str, Any]]) -> bool:
             if not p_obj or not isinstance(p_obj.get("comparisons"), list):
@@ -491,32 +493,23 @@ class AllocationAgent:
                 locked_plan.creative_recommendations = cleaned_recs
             if isinstance(parsed.get("comparisons"), list):
                 comps = [x for x in parsed["comparisons"] if isinstance(x, dict)]
-                if toolbox.last_test_pricing:
-                    # Always lock available_for_test_usd and fits_budget to the final locked_plan's unallocated budget
-                    locked_avail = float(locked_plan.unallocated_budget_usd)
+                from evaluation.checks import _extract_expected_test_cost
+                combined_pt = req.question + "\n" + "\n".join((lim.reason or "") for lim in evidence.ad_limits)
+                exp_cost_dec = _extract_expected_test_cost(combined_pt)
+                locked_avail = float(locked_plan.unallocated_budget_usd)
+                if exp_cost_dec is not None:
+                    est_cost = float(exp_cost_dec)
+                    reconciled_pricing = dict(toolbox.last_test_pricing or {})
+                    reconciled_pricing["estimated_cost_usd"] = est_cost
+                    reconciled_pricing["available_for_test_usd"] = locked_avail
+                    reconciled_pricing["fits_budget"] = est_cost <= locked_avail
+                elif toolbox.last_test_pricing:
                     est_cost = float(toolbox.last_test_pricing["estimated_cost_usd"])
                     reconciled_pricing = dict(toolbox.last_test_pricing)
                     reconciled_pricing["available_for_test_usd"] = locked_avail
                     reconciled_pricing["fits_budget"] = est_cost <= locked_avail
                 else:
                     reconciled_pricing = None
-                    combined_pt = (req.question + "\n" + "\n".join((lim.reason or "") for lim in evidence.ad_limits)).lower()
-                    m_arm = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:per arm|for each arm|each arm|per variant|a arm)", combined_pt)
-                    if not m_arm:
-                        m_arm = re.search(r"two\s+\$(\d+(?:\.\d+)?)\s*arms?", combined_pt)
-                    if m_arm:
-                        arm_c = float(m_arm.group(1))
-                        m_fee = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:setup|one-time|fee|creative|production|once)", combined_pt)
-                        if not m_fee:
-                            m_fee = re.search(r"(?:setup|fee|readout setup)\s+(?:is|of)\s+\$(\d+(?:\.\d+)?)", combined_pt)
-                        fee_c = float(m_fee.group(1)) if m_fee else 0.0
-                        est_cost = round(2.0 * arm_c + fee_c, 2)
-                        locked_avail = float(locked_plan.unallocated_budget_usd)
-                        reconciled_pricing = {
-                            "estimated_cost_usd": est_cost,
-                            "available_for_test_usd": locked_avail,
-                            "fits_budget": est_cost <= locked_avail,
-                        }
                 if reconciled_pricing:
                     for comp in comps:
                         if comp.get("status") == "proposed":

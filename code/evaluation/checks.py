@@ -200,7 +200,7 @@ def _independent_single_booking_check(
 def _extract_expected_test_cost(combined_text: str) -> Optional[Decimal]:
     low = combined_text.lower()
     m_arm = re.search(
-        r"\$(\d+(?:\.\d+)?)\s*(?:per arm|for each arm|each arm|per variant|a arm)",
+        r"\$(\d+(?:\.\d+)?)\s*(?:of\s+media\s+per\s+arm|media\s+per\s+arm|per\s+arm|for\s+each\s+arm|each\s+arm|per\s+variant|a\s+arm)",
         low,
     )
     if not m_arm:
@@ -208,10 +208,17 @@ def _extract_expected_test_cost(combined_text: str) -> Optional[Decimal]:
     if not m_arm:
         return None
     arm_c = Decimal(m_arm.group(1))
-    m_fee = re.search(r"\$(\d+(?:\.\d+)?)\s*(?:setup|one-time|fee|creative|production|once)", low)
+    m_fee = re.search(
+        r"(?:one-time\s+\$(\d+(?:\.\d+)?)\s*(?:setup|fee)|\$(\d+(?:\.\d+)?)\s*(?:setup|one-time|fee|creative|production|once))",
+        low,
+    )
     if not m_fee:
         m_fee = re.search(r"(?:setup|fee|readout setup)\s+(?:is|of)\s+\$(\d+(?:\.\d+)?)", low)
-    fee_c = Decimal(m_fee.group(1)) if m_fee else Decimal("0")
+    fee_c = Decimal("0")
+    if m_fee:
+        fee_str = next((g for g in m_fee.groups() if g is not None), None)
+        if fee_str is not None:
+            fee_c = Decimal(fee_str)
     return Decimal("2") * arm_c + fee_c
 
 
@@ -365,8 +372,9 @@ def _validate_analyzed_comparison(
     comp: dict[str, Any],
     ab_arms: list[Any],
     rationale: str,
+    assess_by_del: Optional[dict[str, Any]] = None,
 ) -> list[str]:
-    """Validate that an analyzed comparison covers both arms, change, controls, metrics, and consequence."""
+    """Validate that an analyzed comparison covers both actual arm ads, change, controls, grounded metrics, and consequence."""
     errs: list[str] = []
     cid = comp.get("comparison_id") or "<missing>"
     arms = comp.get("arms")
@@ -383,22 +391,51 @@ def _validate_analyzed_comparison(
     if not isinstance(finding, str) or len(finding.strip()) < 12:
         errs.append(f"Analyzed comparison {cid} missing substantive finding")
     else:
-        # Require quantitative metric/outcome evidence in finding
         if not re.search(r"\d", finding):
             errs.append(f"Analyzed comparison {cid} finding lacks quantitative metric evidence")
 
-    # Verify both completed arms/ads are referenced across arms + finding when known
+    # Join arm deliveries to their actual ad_ids and metrics
     if len(ab_arms) >= 2 and isinstance(arms, list) and isinstance(finding, str):
         joined = (" ".join(str(x) for x in arms) + " " + finding).lower()
+        actual_ad_ids: set[str] = set()
+        actual_arm_ids: set[str] = set()
+        actual_outcomes: list[int] = []
+        for ab_row in ab_arms:
+            actual_arm_ids.add(ab_row.arm_id.lower())
+            a = (assess_by_del or {}).get(ab_row.delivery_id)
+            if a is not None:
+                actual_ad_ids.add(a.ad_id.lower())
+                if a.qualifying_outcomes is not None:
+                    actual_outcomes.append(int(a.qualifying_outcomes))
+
+        # Fail if arms/finding cites an explicit ad_XXX ID that is NOT one of the completed arms' ads
+        cited_ads = set(re.findall(r"\bad_\d+\b", " ".join(str(x) for x in arms).lower()))
+        if actual_ad_ids and cited_ads and not cited_ads.issubset(actual_ad_ids):
+            bad_ads = sorted(cited_ads - actual_ad_ids)
+            errs.append(
+                f"Analyzed comparison {cid} cites ad ID(s) {bad_ads} not in completed arms ({sorted(actual_ad_ids)})"
+            )
+
+        # Require both completed arms to be represented via actual ad_id or arm_id
         matched_arms = 0
         for ab_row in ab_arms:
-            if ab_row.arm_id.lower() in joined or ab_row.delivery_id.lower() in joined:
+            a = (assess_by_del or {}).get(ab_row.delivery_id)
+            ad_tok = a.ad_id.lower() if a is not None else ""
+            if ab_row.arm_id.lower() in joined or (ad_tok and ad_tok in joined) or ab_row.delivery_id.lower() in joined:
                 matched_arms += 1
-        # Fallback: at least 2 distinct arm strings present in arms list
-        if matched_arms < 2 and len({str(a).strip().lower() for a in arms if str(a).strip()}) < 2:
-            errs.append(f"Analyzed comparison {cid} does not clearly represent both completed arms")
+        if matched_arms < 2:
+            errs.append(f"Analyzed comparison {cid} does not reference both actual completed arms")
 
-    # Verify decision consequence is present in finding, decision_rule, or rationale
+        # Reject obviously fabricated outcome counts in finding (e.g., 999999 outcomes when max actual is small)
+        if actual_outcomes:
+            max_out = max(actual_outcomes)
+            for m_out in re.finditer(r"\b(\d{4,})\s*(?:qualifying\s+)?(?:outcomes|orders|conversions|clicks|downloads|requests)", finding.lower()):
+                claimed = int(m_out.group(1))
+                if claimed > max(max_out * 5, 1000):
+                    errs.append(
+                        f"Analyzed comparison {cid} finding claims ungrounded count {claimed} (max arm outcomes={max_out})"
+                    )
+
     dec_rule = comp.get("decision_rule")
     has_consequence = (
         (isinstance(dec_rule, str) and len(dec_rule.strip()) >= 8)
@@ -493,7 +530,8 @@ def evaluate_case_deterministic(
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"Could not parse applied_constraints from trace: {exc}")
 
-    _, candidates = reconcile_case(evidence, constraints)
+    assessments, candidates = reconcile_case(evidence, constraints)
+    assess_by_del = {a.delivery_id: a for a in assessments}
     cand_map = {(c.ad_id, c.scope_id): c for c in candidates}
     scope_map = {s.scope_id: s for s in evidence.scopes}
 
@@ -618,7 +656,9 @@ def evaluate_case_deterministic(
                 rs_failures.append(f"Analyzed comparison_id {cid_ref} not found in ab_tests <= as_of")
             else:
                 rs_failures.extend(
-                    _validate_analyzed_comparison(comp, ab_by_cid.get(str(cid_ref), []), rationale)
+                    _validate_analyzed_comparison(
+                        comp, ab_by_cid.get(str(cid_ref), []), rationale, assess_by_del=assess_by_del
+                    )
                 )
         elif st == "proposed":
             has_proposed = True
@@ -729,6 +769,18 @@ def evaluate_case_deterministic(
                         f"Funded visually-gated placement ({aid}, {sid}) despite NON_COMPLIANT inspection "
                         f"against {elig.governing_limit_id}"
                     )
+                elif vis_verdict is None:
+                    # Reject explicit VERDICT: UNCERTAIN (require positive COMPLIANT evidence)
+                    has_uncertain = any(
+                        "verdict: uncertain" in str((tc.get("result_summary") or {}).get("visual_observation", "")).lower()
+                        for tc in trace_tool_calls
+                        if tc.get("tool_name") == "inspect_creative" and (tc.get("arguments") or {}).get("ad_id") == aid
+                    )
+                    if has_uncertain:
+                        dc_failures.append(
+                            f"Funded visually-gated placement ({aid}, {sid}) with UNCERTAIN visual verdict "
+                            f"(positive COMPLIANT evidence required for {elig.governing_limit_id})"
+                        )
 
         cand = cand_map.get((aid, sid))
         if cand is None:

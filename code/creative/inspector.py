@@ -68,7 +68,7 @@ class CreativeInspector:
         start_ms: Optional[int],
         end_ms: Optional[int],
     ) -> str:
-        norm = f"v3|{media_path.strip().lower()}|{question_focus.strip().lower()}|{start_ms}|{end_ms}"
+        norm = f"v4|{media_path.strip().lower()}|{question_focus.strip().lower()}|{start_ms}|{end_ms}"
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
 
     def inspect_asset(
@@ -172,10 +172,11 @@ class CreativeInspector:
             "Return a concise, factual visual report:\n"
             "1. Exact observable scenes, objects, and any on-screen text (verbatim) ONLY inside the specified time window.\n"
             "2. For videos, include exact timestamps (MM:SS–MM:SS) for key shots/text. NEVER attribute captions or scenes from earlier/later in the video to the specified window.\n"
-            "3. Direct factual answer to the inspection question (do NOT guess or assume anything not clearly visible).\n"
-            "4. Final line MUST be exactly one of: VERDICT: COMPLIANT, VERDICT: NON_COMPLIANT, or VERDICT: UNCERTAIN.\n"
-            "   - Output VERDICT: NON_COMPLIANT if the required visual cue/text is absent, blurry/unreadable, only appears outside the specified window, OR if the asset/window matches a pattern explicitly rejected by the governing requirement (e.g. side profile, lifestyle shot, solo counter, checkout capture, headline-only).\n"
-            "   - Output VERDICT: COMPLIANT ONLY if every positive requirement is unambiguously visible inside the specified window and no exclusion applies."
+            "3. Package rule: The delivered ad package includes BOTH the media file AND the supplied Ad copy / CTA above. Evaluate visual/headline requirements from the media AND body-copy/caption requirements from the supplied Ad copy + media together (do NOT reject an asset just because a required caption is in Ad copy rather than overlaid on the image).\n"
+            "4. Direct factual answer to the inspection question (do NOT guess or assume anything not clearly visible).\n"
+            "5. Final line MUST be exactly one of: VERDICT: COMPLIANT, VERDICT: NON_COMPLIANT, or VERDICT: UNCERTAIN.\n"
+            "   - Output VERDICT: NON_COMPLIANT if the required visual cue/text is absent from both media and supplied copy (as applicable), blurry/unreadable, only appears outside the specified window, OR if the asset/window matches a pattern explicitly rejected by the governing requirement (e.g. side profile, lifestyle shot, solo counter, checkout capture, headline-only).\n"
+            "   - Output VERDICT: COMPLIANT ONLY if every positive requirement is unambiguously satisfied by the delivered package (media + supplied Ad copy/CTA) inside the specified window and no exclusion applies."
         )
 
         input_blocks = [

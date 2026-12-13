@@ -609,14 +609,15 @@ class CaseToolbox:
                         )
                     )
                     existing_ex.add((aid, sid))
-                elif withhold_uninspected and not any(v is True for v in matched_verdicts) and any(v is False for v in matched_verdicts):
+                elif not any(v is True for v in matched_verdicts):
+                    # Require affirmative COMPLIANT evidence: UNCERTAIN or ambiguous verdicts cannot fund visually-gated slots
                     constraints.excluded_placements.append(
                         ExcludedPlacement(
                             ad_id=aid,
                             scope_id=sid,
                             reason=(
                                 f"Withheld unsupported spend: visual inspection did not affirmatively confirm "
-                                f"governing limit {elig.governing_limit_id}."
+                                f"COMPLIANT against governing limit {elig.governing_limit_id}."
                             ),
                         )
                     )

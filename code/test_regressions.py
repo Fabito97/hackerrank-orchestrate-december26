@@ -269,6 +269,41 @@ class AuditRegressionTests(unittest.TestCase):
             v, _, _ = evaluate_case_deterministic(self.reqs[cid], self.rows[cid], self.store, trace_dir=self.trace_dir)
             self.assertEqual(v.verdict, "PASS", f"{cid} unexpectedly failed: {v.failures}")
 
+    def test_uncertain_visual_verdicts_withhold_spend_and_fabricated_ab_fails(self) -> None:
+        # 1. Two VERDICT: UNCERTAIN observations on case_93 must NOT fund the silver phone
+        ev93 = self.store.fetch_case_evidence(self.reqs["case_93"])
+        tb = CaseToolbox(ev93, self.store)
+        tb.inspected_results["ad_214"].append(
+            {"status": "inspected", "visual_observation": "Blurry.\nVERDICT: UNCERTAIN"}
+        )
+        tb.inspected_results["ad_215"].append(
+            {"status": "inspected", "visual_observation": "Blurry.\nVERDICT: UNCERTAIN"}
+        )
+        res = tb.compute_allocation_plan({})
+        self.assertEqual(res.get("allocations"), [])
+
+        # 2. case_126 fabricated nonexistent ad IDs + 999999 outcomes must FAIL
+        r126 = dict(self.rows["case_126"])
+        c126 = json.loads(r126["comparisons_json"])
+        for c in c126:
+            if c.get("status") == "analyzed":
+                c["arms"] = ["ad_9991", "ad_9992"]
+                c["finding"] = "ad_9991 delivered 999999 outcomes vs ad_9992."
+        r126["comparisons_json"] = json.dumps(c126)
+        v126, _, _ = evaluate_case_deterministic(self.reqs["case_126"], r126, self.store, trace_dir=self.trace_dir)
+        self.assertEqual(v126.verdict, "FAIL")
+
+        # 3. Removing comparisons_json fails on all "of media per arm" requests
+        media_per_arm_ids = [
+            cid for cid, req in self.reqs.items() if "of media per arm" in req.question.lower()
+        ]
+        self.assertGreaterEqual(len(media_per_arm_ids), 14)
+        for cid in media_per_arm_ids:
+            row_empty = dict(self.rows[cid])
+            row_empty["comparisons_json"] = "[]"
+            v_emp, _, _ = evaluate_case_deterministic(self.reqs[cid], row_empty, self.store, trace_dir=self.trace_dir)
+            self.assertEqual(v_emp.verdict, "FAIL", f"{cid} should FAIL when comparisons_json is empty")
+
 
 if __name__ == "__main__":
     unittest.main()
