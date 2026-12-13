@@ -15,6 +15,7 @@ if str(CODE_DIR) not in sys.path:
 
 from agent import AllocationAgent, DEFAULT_MODEL, UsageTracker
 from allocation import build_plan
+from creative import CreativeInspector
 from evidence import DatasetStore, load_requests
 from measurement import reconcile_case
 from models import AllocationConstraints, MarketingRequest, PlanResult
@@ -68,9 +69,16 @@ def run_batch(
         requests = [r for r in requests if r.case_id in case_ids]
 
     usage_log = Path(trace_dir) / "usage.jsonl" if trace_dir is not None else None
+    cache_path = Path(trace_dir) / "media_cache.json" if trace_dir is not None else None
     tracker = UsageTracker(log_path=usage_log)
+    inspector = CreativeInspector(dataset_dir=dataset_dir, cache_path=cache_path)
     agent = (
-        AllocationAgent(model=model, max_turns=max_turns, usage_tracker=tracker)
+        AllocationAgent(
+            model=model,
+            max_turns=max_turns,
+            usage_tracker=tracker,
+            creative_inspector=inspector,
+        )
         if use_llm
         else None
     )

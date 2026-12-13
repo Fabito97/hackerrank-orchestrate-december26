@@ -17,10 +17,12 @@ from dotenv import load_dotenv
 from google import genai
 
 from allocation import build_plan
+from creative import CreativeInspector
 from evidence import DatasetStore
 from measurement import reconcile_case
 from measurement.reconciler import round_display
 from models import (
+    AdRecord,
     AllocationConstraints,
     Candidate,
     CaseEvidence,
@@ -59,9 +61,10 @@ STRICT RULES:
    - Single-block constraints ("run one more $X block" -> set `max_single_block_only: true`).
 3. If the case mentions an A/B test or comparison, call `get_ab_comparisons`.
 4. If the case mentions a specific external/peer delivery or ad ID not in the case scopes, call `get_reference_record`.
-5. ALWAYS call `compute_allocation_plan` with any extracted constraints to get the exact, verified dollar allocations and unallocated budget.
-6. If the request asks to price a proposed future test against remaining budget or a deadline, call `price_proposed_test` AFTER `compute_allocation_plan`.
-7. Once you have the verified plan, reply with a single JSON object (no markdown fences) with these keys:
+5. Call `inspect_creative` whenever visual/media content could change eligibility/approval (e.g., an ad_limit or question requires a specific object/scene/text in a served window) OR when the request asks for a creative edit, timestamped opening-shot test, or new creative brief. Never guess what appears in an image or video from filenames or segment click counts alone. If visual inspection shows an ad fails a required placement condition, block it via `excluded_placements` in `compute_allocation_plan`.
+6. ALWAYS call `compute_allocation_plan` with any extracted constraints to get the exact, verified dollar allocations and unallocated budget.
+7. If the request asks to price a proposed future test against remaining budget or a deadline, call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, `fits_budget` (and `fits_deadline` if applicable) in the `proposed` entry of `comparisons`.
+8. Once you have the verified plan, reply with a single JSON object (no markdown fences) with these keys:
    {
      "rationale": "Concise explanation answering every part of the client's question, citing exact numbers and what could change the plan.",
      "creative_recommendations": [
@@ -120,6 +123,33 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "ad_id": {"type": "string"},
                 "scope_id": {"type": "string"},
             },
+        },
+    },
+    {
+        "type": "function",
+        "name": "inspect_creative",
+        "description": (
+            "Visually inspect the actual image or video file for an ad_id (plus copy, CTA, and video segment timestamps). "
+            "Use when visual approval could change funding, or when recommending a creative edit, timestamped shot, or new brief."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ad_id": {"type": "string", "description": "The ad_id to inspect."},
+                "question_focus": {
+                    "type": "string",
+                    "description": "What specific visual detail, on-screen text, shot, or approval cue to verify.",
+                },
+                "start_ms": {
+                    "type": "integer",
+                    "description": "Optional start of served video window in milliseconds.",
+                },
+                "end_ms": {
+                    "type": "integer",
+                    "description": "Optional end of served video window in milliseconds.",
+                },
+            },
+            "required": ["ad_id", "question_focus"],
         },
     },
     {
@@ -310,6 +340,7 @@ class AllocationAgent:
         thinking_level: str = "low",
         timeout_seconds: float = 90.0,
         usage_tracker: Optional[UsageTracker] = None,
+        creative_inspector: Optional[CreativeInspector] = None,
     ) -> None:
         self.model = model
         self.max_turns = max_turns
@@ -317,6 +348,7 @@ class AllocationAgent:
         self.thinking_level = thinking_level
         self.timeout_seconds = timeout_seconds
         self.usage_tracker = usage_tracker or UsageTracker()
+        self.creative_inspector = creative_inspector
         self._client: Optional[genai.Client] = None
         self._client_lock = threading.Lock()
 
@@ -404,6 +436,7 @@ class AllocationAgent:
         active_constraints = AllocationConstraints()
         last_assessments, last_candidates = reconcile_case(evidence, active_constraints)
         locked_plan: Optional[PlanResult] = None
+        last_test_pricing: Optional[dict[str, Any]] = None
 
         # --- Guardrailed Tool Implementations ---
         def tool_get_reconciled_candidates(args: dict[str, Any]) -> dict[str, Any]:
@@ -541,6 +574,33 @@ class AllocationAgent:
                 scope_id=args.get("scope_id"),
             )
 
+        def tool_inspect_creative(args: dict[str, Any]) -> dict[str, Any]:
+            ad_id = args["ad_id"]
+            focus = args.get("question_focus", "Describe key scenes, on-screen text, and timestamps.")
+            start_ms = args.get("start_ms")
+            end_ms = args.get("end_ms")
+            ad = evidence.ads.get(ad_id)
+            if ad is None:
+                ref = store.get_reference_record(as_of=req.as_of, ad_id=ad_id)
+                if ref.get("ad"):
+                    ad = AdRecord(**ref["ad"])
+            ad_del_ids = {d.delivery_id for d in evidence.deliveries if d.ad_id == ad_id}
+            ad_segs = [s for s in evidence.video_segments if s.delivery_id in ad_del_ids]
+            inspector = self.creative_inspector or CreativeInspector(store.dataset_dir)
+            return inspector.inspect_asset(
+                case_id=req.case_id,
+                ad=ad,
+                question_focus=focus,
+                client=self._get_client(),
+                model=self.model,
+                usage_tracker=self.usage_tracker,
+                estimate_cost_fn=_estimate_cost_usd,
+                start_ms=int(start_ms) if start_ms is not None else None,
+                end_ms=int(end_ms) if end_ms is not None else None,
+                video_segments=ad_segs,
+                timeout_seconds=self.timeout_seconds,
+            )
+
         def tool_compute_allocation_plan(args: dict[str, Any]) -> dict[str, Any]:
             nonlocal active_constraints, last_assessments, last_candidates, locked_plan
             active_constraints = AllocationConstraints.model_validate(args or {})
@@ -562,6 +622,7 @@ class AllocationAgent:
             }
 
         def tool_price_proposed_test(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal last_test_pricing
             arm_cost = Decimal(str(args["arm_cost_usd"]))
             num_arms = int(args.get("num_arms", 2))
             setup_fee = Decimal(str(args.get("setup_fee_usd", 0)))
@@ -579,12 +640,14 @@ class AllocationAgent:
                 ready_date = req.as_of + timedelta(days=total_days)
                 resp["estimated_ready_date"] = ready_date.isoformat()
                 resp["fits_deadline"] = ready_date <= dl
+            last_test_pricing = resp
             return resp
 
         tool_dispatch = {
             "get_reconciled_candidates": tool_get_reconciled_candidates,
             "get_ab_comparisons": tool_get_ab_comparisons,
             "get_reference_record": tool_get_reference_record,
+            "inspect_creative": tool_inspect_creative,
             "compute_allocation_plan": tool_compute_allocation_plan,
             "price_proposed_test": tool_price_proposed_test,
         }
@@ -704,9 +767,15 @@ class AllocationAgent:
                     x for x in parsed["creative_recommendations"] if isinstance(x, dict)
                 ]
             if isinstance(parsed.get("comparisons"), list):
-                locked_plan.comparisons = [
-                    x for x in parsed["comparisons"] if isinstance(x, dict)
-                ]
+                comps = [x for x in parsed["comparisons"] if isinstance(x, dict)]
+                if last_test_pricing:
+                    for comp in comps:
+                        if comp.get("status") == "proposed":
+                            for k in ("estimated_cost_usd", "available_for_test_usd", "fits_budget", "fits_deadline"):
+                                if k in last_test_pricing and k not in comp:
+                                    comp[k] = last_test_pricing[k]
+                            break
+                locked_plan.comparisons = comps
             if isinstance(parsed.get("extra_evidence_refs"), list):
                 existing_ids = {r.source_id for r in locked_plan.evidence_refs}
                 for item in parsed["extra_evidence_refs"]:
