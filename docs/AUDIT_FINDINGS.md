@@ -1,5 +1,13 @@
 # Implementation Audit Findings
 
+## Confirmation of 1b6197f - 2026-12-14
+
+**The reviewed allocation and pricing fixes pass.** Both AT&T proposals now vary initial screening messages and preserve four active lines. The $64 test exceeds the $44 balance in case_233 and fits the $71 balance in case_352. For precision, case_352 should also explicitly mention completed transfers within seven days in the fixed qualifying event.
+
+All nine regression tests and 500 saved-row evaluations passed. The 14 creative reversals and 14 comparison omissions all failed as intended. All 571 allocations reconcile. The code archive matches the checkout, including all 500 trace plans and both reports. Usage reconciles to 1,236 calls, 5,924,065 tokens and $0.5962 under the existing attribution convention. All ZIPs passed integrity checks. The transcript matched the pre-review log.
+
+The cost validator rejects “$999.99 per outcome” but still accepts the original “cost per outcome of $999.99” probe in case_126. This is an evaluator coverage gap demonstrated in memory, not a claim in the saved output. Root starter-document links now resolve. Relative links to root files still need a parent-directory prefix in docs/FINDINGS.md and docs/SOLUTION_DESIGN.md.
+
 ## Recheck of e562518 - 2026-12-14
 
 **The four pricing discrepancies are resolved.** This review supersedes the prior pricing hold. The saved rationales and structured estimates agree for cases 91 ($48 against $27), 122 ($54 against $37), 233 ($64 against $44) and 352 ($64 against $71). The rollout amounts and budget checks pass.

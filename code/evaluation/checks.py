@@ -464,16 +464,18 @@ def _validate_analyzed_comparison(
             if arm_out_dec[aid_k] > 0:
                 valid_cpos.append(float(sp_k / Decimal(arm_out_dec[aid_k])))
         if valid_cpos:
-            for m_cpo in re.finditer(
+            cpo_patterns = (
                 r"\$(\d+(?:\.\d+)?)\s*(?:per\s+(?:qualifying\s+|confirmed\s+|fulfilled\s+)?(?:outcome|order|conversion|download|request|claim|transfer|household)|/\s*(?:outcome|order|conversion|cpa|cpo))",
-                finding.lower(),
-            ):
-                claimed_cpo = float(m_cpo.group(1))
-                if not any(abs(claimed_cpo - vc) <= max(0.15, vc * 0.02) for vc in valid_cpos):
-                    errs.append(
-                        f"Analyzed comparison {cid} finding claims ungrounded cost-per-outcome ${claimed_cpo:.2f} "
-                        f"(settled arm CPOs={[round(v, 2) for v in sorted(set(valid_cpos))]})"
-                    )
+                r"(?:cost\s+per\s+(?:qualifying\s+|confirmed\s+|fulfilled\s+)?(?:outcome|order|conversion|download|request|claim|transfer|household)|cpo|cpa)\s*(?:of|is|=|:|at)?\s*\$(\d+(?:\.\d+)?)",
+            )
+            for pat in cpo_patterns:
+                for m_cpo in re.finditer(pat, finding.lower()):
+                    claimed_cpo = float(m_cpo.group(1))
+                    if not any(abs(claimed_cpo - vc) <= max(0.15, vc * 0.02) for vc in valid_cpos):
+                        errs.append(
+                            f"Analyzed comparison {cid} finding claims ungrounded cost-per-outcome ${claimed_cpo:.2f} "
+                            f"(settled arm CPOs={[round(v, 2) for v in sorted(set(valid_cpos))]})"
+                        )
 
     dec_rule = comp.get("decision_rule")
     has_consequence = (

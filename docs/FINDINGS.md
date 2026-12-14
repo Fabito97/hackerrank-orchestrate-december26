@@ -4,11 +4,11 @@
 
 For each client request, recommend **which ad to fund, where to run it, how much to commit now, and what evidence would change that decision**. The evaluator must be able to reconstruct the decision from the records available at the time. A correct allocation can still have an unsupported explanation.
 
-Use the [challenge statement](problem_statement.md) and [JSON field guide](dataset/output_json.md) for the official contract. The classifications and reconciliation approach below describe our working interpretation. No scored run has been performed.
+Use the [challenge statement](../problem_statement.md) and [JSON field guide](../dataset/output_json.md) for the official contract. The classifications and reconciliation approach below describe our working interpretation. No scored run has been performed.
 
 ## 1. Read the request before ranking ads
 
-The [500 scored requests](dataset/marketing_requests.csv) cover 30 campaigns. A campaign provides shared context. Each case defines a separate decision with its own budget, cutoff, constraints and deliverables. Read the question alongside the structured fields. For example, case_36 gives product-specific contribution values in prose, and case_429 adds a separate zero-misroute rule.
+The [500 scored requests](../dataset/marketing_requests.csv) cover 30 campaigns. A campaign provides shared context. Each case defines a separate decision with its own budget, cutoff, constraints and deliverables. Read the question alongside the structured fields. For example, case_36 gives product-specific contribution values in prose, and case_429 adds a separate zero-misroute rule.
 
 | Objective | Cases | How to compare eligible choices |
 |---|---:|---|
@@ -20,7 +20,7 @@ There are 30 distinct success events and 33 secondary metrics. Of the 500 second
 
 ### Decision families
 
-The [case index](request_classification.csv) assigns each request one main family for navigation. These are analyst labels. A request can require several kinds of work, and its objective applies across all of them.
+The [case index](../request_classification.csv) assigns each request one main family for navigation. These are analyst labels. A request can require several kinds of work, and its objective applies across all of them.
 
 | Family | Cases | Representative question |
 |---|---:|---|
@@ -36,11 +36,11 @@ The [case index](request_classification.csv) assigns each request one main famil
 
 ## 2. Follow the records
 
-Each SQLite file under [dataset](dataset/) contains a table of the same name. Start with the request and keep the identifiers throughout the review.
+Each SQLite file under [dataset](../dataset/) contains a table of the same name. Start with the request and keep the identifiers throughout the review.
 
 | Starting point | Lookup | Business meaning |
 |---|---|---|
-| `campaign_id` | [Campaign briefs](dataset/campaign_briefs/) by ID inside the brief | Audience, overall goal and qualifying event |
+| `campaign_id` | [Campaign briefs](../dataset/campaign_briefs/) by ID inside the brief | Audience, overall goal and qualifying event |
 | `case_id` | `case_scopes` | Market, audience, platform, placement, eligibility and scope cap |
 | `scope_id` | `delivery_report` | Historical spend, date and engagement for each delivery |
 | `ad_id` from delivery | `ads` → `media_path` | Copy, call to action, media and client or peer ownership |
@@ -72,7 +72,7 @@ Each SQLite file under [dataset](dataset/) contains a table of the same name. St
 
 ## 4. Reconstruct a worked answer
 
-In [sample request](dataset/sample_marketing_requests.csv) case_01, Starbucks has $180, a June 5 cutoff and a 10% seven-day uninstall ceiling. Count first fulfilled app orders after an attributed install.
+In [sample request](../dataset/sample_marketing_requests.csv) case_01, Starbucks has $180, a June 5 cutoff and a 10% seven-day uninstall ceiling. Count first fulfilled app orders after an attributed install.
 
 | Market and scope | Ad and delivery | Cost per order | Uninstalls | Allocation and reason |
 |---|---|---:|---:|---|
@@ -83,7 +83,7 @@ In [sample request](dataset/sample_marketing_requests.csv) case_01, Starbucks ha
 
 For delivery_03, $90 divided by 15 fulfilled orders (outcome-report_06) gives $6. The 30 installations (outcome-report_05) explain the denominator for the uninstall check, 1 of 30 (secondary-report_03). For delivery_04, secondary-report_04 was pending on June 5. The zero in secondary-report_05 arrived June 8.
 
-The [worked plan](dataset/sample_output.csv) commits $165 and leaves **$15 unallocated**. It separately proposes testing the phone shot at 00:03–00:04 as the opening (video-segment_02). The shot is a test idea. Its effect on fulfilled orders remains unproven.
+The [worked plan](../dataset/sample_output.csv) commits $165 and leaves **$15 unallocated**. It separately proposes testing the phone shot at 00:03–00:04 as the opening (video-segment_02). The shot is a test idea. Its effect on fulfilled orders remains unproven.
 
 Across all 37 worked plans, budgets reconciled and all 59 funded ad/scope pairs matched decision metrics and eligible campaign deliveries with outcome and secondary records. Two plans withheld all spend. These checks establish consistency of the links and arithmetic. Independent recalculation of every metric, creative claim and recommendation remains open.
 
@@ -96,9 +96,9 @@ Across all 37 worked plans, budgets reconciled and all 59 funded ad/scope pairs 
 ## 6. Implementation and evaluation checklist
 
 1. Capture each obligation from the question and structured fields. Keep accepted and rejected record IDs, cutoff decisions, calculations and unresolved issues in the trace.
-2. Generate one row per scored case through the API. Match the [header](dataset/output.csv). Use arrays for allocations, decision metrics, creative recommendations, comparisons and evidence references. Use `[]` for empty arrays. Explain the decision in `rationale`. Reconcile `unallocated_budget_usd` to the case budget minus rollout allocations.
+2. Generate one row per scored case through the API. Match the [header](../dataset/output.csv). Use arrays for allocations, decision metrics, creative recommendations, comparisons and evidence references. Use `[]` for empty arrays. Explain the decision in `rationale`. Reconcile `unallocated_budget_usd` to the case budget minus rollout allocations.
 3. Independently check evidence, reasoning and decision. Recompute metrics from source rows, verify each material claim and confirm the answer covers every client question. Test the worked cases above before the full run.
-4. Follow [submission instructions](SUBMISSION.md). Include scored traces, one reasoned verdict per scored case in `evaluation/evaluation.md`, and model calls, tokens and costs for the final run in `evaluation/usage_report.md`. Keep the dataset intact. Fix discrepancies at the source and regenerate the CSV.
+4. Follow [submission instructions](../SUBMISSION.md). Include scored traces, one reasoned verdict per scored case in `evaluation/evaluation.md`, and model calls, tokens and costs for the final run in `evaluation/usage_report.md`. Keep the dataset intact. Fix discrepancies at the source and regenerate the CSV.
 
 ## Verification and gaps
 

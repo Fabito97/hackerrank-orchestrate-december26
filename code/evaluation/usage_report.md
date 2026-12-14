@@ -1,14 +1,14 @@
 # Token Usage and Cost Analysis
 
-- **Generated (UTC):** 2026-12-14T07:34:36Z
+- **Generated (UTC):** 2026-12-14T07:52:58Z
 - **Run ID Filter:** `all_records_in_run_ledger`
 - **Models Used:** `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`
 - **Requests in Run:** 500
-- **Total Model Calls:** 1236 (retries: 1)
-- **Total Tokens:** 5,924,065 (avg **11,848.1** tokens/request)
-- **Estimated Total Cost (Final-Plan Attributed):** **$0.5962** (avg **$0.001192**/request)
-- **Superseded / Re-run Work (Excluded Above):** 388 calls, 2,105,823 tokens, $0.2085
-- **Gross Ledger Totals (All Attempts):** 1624 calls, 8,029,888 tokens, $0.8047
+- **Total Model Calls:** 1237 (retries: 1)
+- **Total Tokens:** 5,929,390 (avg **11,858.8** tokens/request)
+- **Estimated Total Cost (Final-Plan Attributed):** **$0.5968** (avg **$0.001194**/request)
+- **Superseded / Re-run Work (Excluded Above):** 390 calls, 2,117,305 tokens, $0.2099
+- **Gross Ledger Totals (All Attempts):** 1627 calls, 8,046,695 tokens, $0.8066
 - **Reproduce Command:** `python code/main.py --input dataset\marketing_requests.csv --output output.csv --trace-dir code\traces\scored_run --workers 3 --resume`
 
 ## Per-Model Breakdown & Overall Totals
@@ -16,14 +16,14 @@
 | Provider | Model | Calls | Input Tokens | Output Tokens | Thought Tokens | Cached Tokens | Total Tokens | Avg Tokens / Req | Est. Total Cost (USD) | Est. Cost / Req (USD) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | google | `gemini-3.1-flash-lite` | 450 | 2,044,665 | 119,282 | 147,272 | 232,569 | 2,311,219 | 4,622.4 | $0.1994 | $0.000399 |
-| google | `gemini-3.5-flash-lite` | 786 | 3,456,619 | 127,878 | 28,349 | 838,164 | 3,612,846 | 7,225.7 | $0.3968 | $0.000794 |
-| **TOTAL** | **All Models** | **1236** | **5,501,284** | **247,160** | **175,621** | **1,070,733** | **5,924,065** | **11,848.1** | **$0.5962** | **$0.001192** |
+| google | `gemini-3.5-flash-lite` | 787 | 3,462,142 | 127,954 | 28,075 | 840,184 | 3,618,171 | 7,236.3 | $0.3974 | $0.000795 |
+| **TOTAL** | **All Models** | **1237** | **5,506,807** | **247,236** | **175,347** | **1,072,753** | **5,929,390** | **11,858.8** | **$0.5968** | **$0.001194** |
 
 ## Generation vs. Evaluation Breakdown
 
 | Phase | Calls | Total Tokens | Est. Cost (USD) |
 |---|---:|---:|---:|
-| Generation | 1236 | 5,924,065 | $0.5962 |
+| Generation | 1237 | 5,929,390 | $0.5968 |
 
 ## Pricing Assumptions (USD per 1M Tokens)
 

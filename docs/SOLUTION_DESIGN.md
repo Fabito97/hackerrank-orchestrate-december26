@@ -20,7 +20,7 @@ This division limits the number of model calls, keeps numerical decisions reprod
 | The 37 worked plans include 59 allocations and two decisions with no spend. | Support several placements and an empty allocation. Check that all dollars are accounted for. |
 | Some financial terms, caps and approvals appear in prose. | Read the full question and relevant report notes before calculating a plan. |
 
-See [our findings](FINDINGS.md) for the underlying examples and [the challenge statement](problem_statement.md) for the requirements. The [nine decision families](request_classification.csv) help select test cases. They are our analysis labels. The agent must infer each request's obligations from its source records, including overlapping tasks.
+See [our findings](FINDINGS.md) for the underlying examples and [the challenge statement](../problem_statement.md) for the requirements. The [nine decision families](../request_classification.csv) help select test cases. They are our analysis labels. The agent must infer each request's obligations from its source records, including overlapping tasks.
 
 ### Proposed information flow
 
@@ -89,7 +89,7 @@ The application sets the case ID, campaign ID and cutoff once. The agent receive
 
 | Proposed tool | What it retrieves or computes | When to use it |
 |---|---|---|
-| `get_brief` | Match the campaign ID inside [campaign briefs](dataset/campaign_briefs/) | Always. Confirm the outcome, audience and campaign context. |
+| `get_brief` | Match the campaign ID inside [campaign briefs](../dataset/campaign_briefs/) | Always. Confirm the outcome, audience and campaign context. |
 | `list_opportunities` | `case_scopes` by case, `delivery_report` by scope, `ads` by ad, `ad_limits` by scope and ad | Always. Include zero-cap and excluded options with reasons. Preserve free-text terms and dates. |
 | `get_reports` | Separate outcome and secondary histories by delivery ID, including measurement definitions and windows | Always for relevant deliveries. Keep candidate identity even if one report stream is absent. |
 | `get_comparison` | Follow delivery IDs to `ab_tests`, then retrieve the complete comparison by ID, grouped by arm | When a comparison exists or is requested. Include every relevant delivery per arm. |
@@ -109,7 +109,7 @@ Validate extracted amounts, units, dates, operators and IDs against the cited in
 4. **Calculate independently.** Count spend once per delivery. Compute primary cost from qualifying outcomes, and the secondary percentage from its own numerator and denominator. Compare unrounded values with the stated operator. Use decimal money or integer cents and round only as the request requires.
 5. **Pool only compatible observations.** Check population overlap, event definitions, windows, placement and experimental assignment. For a valid combined rate, divide summed numerators by summed denominators. Apply per-placement or combined limits at the level specified by the client.
 
-Use the [published metric statuses](dataset/output_json.md) of `confirmed`, `pending`, `unavailable`, `partial_window` and `projected`. Keep confirmed zero outcomes as zero in the supporting counts. Cost per zero outcomes is undefined. Emit a null value with the appropriate status. Use a null secondary pass flag when the evidence cannot decide. “Superseded” and “conflicting” are internal reasons for handling records.
+Use the [published metric statuses](../dataset/output_json.md) of `confirmed`, `pending`, `unavailable`, `partial_window` and `projected`. Keep confirmed zero outcomes as zero in the supporting counts. Cost per zero outcomes is undefined. Emit a null value with the appropriate status. Use a null secondary pass flag when the evidence cannot decide. “Superseded” and “conflicting” are internal reasons for handling records.
 
 **Why the cutoff belongs here.** In case_247, outcome-report_2056 gives 140 verified publications by August 27. The signed replacement, outcome-report_2059, arrives August 28. The August 27 forecast uses 140. Loading both numbers into an unrestricted model prompt risks using information a client could not have known.
 
@@ -170,11 +170,11 @@ The writer receives the chosen allocations, computed metrics, rejected alternati
 | `evidence_refs_json` | Source ID and the precise claim each record supports |
 | `rationale` | Why this plan fits the objective and constraints, and what could change it |
 
-Use arrays for all five JSON fields, including `[]` when empty. Validate the [exact header](dataset/output.csv), parse each embedded array and compare case IDs against the input set. The 500 IDs need not be consecutive. Generate the root CSV through the recommendation API. Fix defects in the solution and rerun rather than editing rows.
+Use arrays for all five JSON fields, including `[]` when empty. Validate the [exact header](../dataset/output.csv), parse each embedded array and compare case IDs against the input set. The 500 IDs need not be consecutive. Generate the root CSV through the recommendation API. Fix defects in the solution and rerun rather than editing rows.
 
 ### One complete pass through the system
 
-For Starbucks [sample case_01](dataset/sample_marketing_requests.csv), the interpreter records $180, a June 5 cutoff, a 10% uninstall ceiling and requests for a completed comparison and an opening-shot test.
+For Starbucks [sample case_01](../dataset/sample_marketing_requests.csv), the interpreter records $180, a June 5 cutoff, a 10% uninstall ceiling and requests for a completed comparison and an opening-shot test.
 
 | Step | Result passed forward |
 |---|---|
@@ -182,7 +182,7 @@ For Starbucks [sample case_01](dataset/sample_marketing_requests.csv), the inter
 | Reconcile | Seattle delivery_03 spent $90 for 15 qualifying orders, or $6 each. One uninstall among 30 installs gives 3.33%. Seattle text has a pending review. |
 | Compare | Boston video costs $6 per order but fails at 12%. Boston text costs $9 and passes at 4%. |
 | Allocate | Boston text receives $55 under the ad limit. Seattle video receives $110 under the scope cap. Leave $15. |
-| Advise | The [worked answer](dataset/sample_output.csv) proposes testing the phone shot at 00:03–00:04. The agent should verify that shot against the media and cite video-segment_02. |
+| Advise | The [worked answer](../dataset/sample_output.csv) proposes testing the phone shot at 00:03–00:04. The agent should verify that shot against the media and cite video-segment_02. |
 | Review | Check the $165 total, evidence dates, both Boston arms, the pending Seattle result and the test decision rule. |
 
 This walkthrough specifies expected behavior from a supplied example. The application has not run it yet.
@@ -212,7 +212,7 @@ Use deterministic checks for numeric and structural claims. For a material visua
 
 ### Assumptions to verify before committing dependencies
 
-- **Runtime and API.** Python follows the supplied starter. The inspected [submission guide](SUBMISSION.md) requires generation through the solution's API but specifies no transport. We propose one callable recommendation interface used by the CLI. Confirm whether an HTTP adapter is required and verify the available Python and media runtimes.
+- **Runtime and API.** Python follows the supplied starter. The inspected [submission guide](../SUBMISSION.md) requires generation through the solution's API but specifies no transport. We propose one callable recommendation interface used by the CLI. Confirm whether an HTTP adapter is required and verify the available Python and media runtimes.
 - **Model and budget.** Provider, model, available credentials, time allowance and price ceiling remain open. Start with one structured interpretation pass and one writing pass where needed. Add focused media or review calls only when evidence warrants them. Measure the pilot before setting concurrency and retry limits.
 - **Optimization.** Small purchasing menus appear suitable for enumeration. Verify menu sizes, overlapping constraints and supported forecast rules before adding a solver. Avoid a separate service for each decision family.
 - **Caching and recovery.** Cache immutable briefs and media observations by asset identity, time bounds and inspection settings. Keep dated evidence and decisions case-specific. Retry transient failures within a bound. If a required tool still fails, record a run failure and resolve it before submission. Missing business evidence can justify holding spend. A broken tool cannot establish that evidence is missing.
@@ -221,4 +221,4 @@ Use deterministic checks for numeric and structural claims. For a material visua
 
 Keep the implementation under `code/`. The final run produces root `output.csv`, scored case traces, `evaluation/evaluation.md` with one verdict per case, and `evaluation/usage_report.md` inside the code archive. Capture calls, model and provider, input and output tokens and estimated spend, including retries and model-assisted review. Distinguish generation and review totals and report per-model totals, overall totals and averages per request for the same run. Document pricing assumptions and the command to reproduce the CSV.
 
-Follow [SUBMISSION.md](SUBMISSION.md) for packaging. Keep the development transcript and exported coding sessions separate from the scored agent traces. Leave kickoff inputs intact and generated submission artifacts out of version control.
+Follow [SUBMISSION.md](../SUBMISSION.md) for packaging. Keep the development transcript and exported coding sessions separate from the scored agent traces. Leave kickoff inputs intact and generated submission artifacts out of version control.
