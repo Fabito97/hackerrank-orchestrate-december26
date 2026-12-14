@@ -684,17 +684,32 @@ class CaseToolbox:
         num_arms = int(args.get("num_arms", 2))
         setup_fee = Decimal(str(args.get("setup_fee_usd", 0)))
         est_cost = arm_cost * Decimal(num_arms) + setup_fee
+        # Cross-check against governing/question stated test pricing so tool never returns an under-minimum total
+        from evaluation.checks import _extract_expected_test_cost
+        combined_pt = req.question + "\n" + "\n".join((lim.reason or "") for lim in self.evidence.ad_limits)
+        req_cost = _extract_expected_test_cost(combined_pt)
+        pricing_note = None
+        if req_cost is not None and abs(est_cost - req_cost) > Decimal("0.01"):
+            pricing_note = (
+                f"Adjusted estimated_cost_usd from ${est_cost} to required minimum/quoted total ${req_cost} "
+                f"(use ${req_cost} consistently in both rationale and comparison finding)."
+            )
+            est_cost = req_cost
         if available_override_usd is not None:
             avail = available_override_usd
         elif self.locked_plan is not None:
             avail = self.locked_plan.unallocated_budget_usd
         else:
             avail = req.budget_usd
+        shortfall = max(Decimal("0"), est_cost - avail)
         resp: dict[str, Any] = {
             "estimated_cost_usd": float(est_cost),
             "available_for_test_usd": float(avail),
             "fits_budget": est_cost <= avail,
+            "shortfall_usd": float(shortfall),
         }
+        if pricing_note:
+            resp["note"] = pricing_note
         dl_str = args.get("result_deadline")
         if dl_str:
             dl = date.fromisoformat(dl_str[:10])

@@ -1,5 +1,24 @@
 # Implementation Audit Findings
 
+## Final recheck of 0a62039 - 2026-12-13
+
+**Verdict: previously flagged allocations corrected. Four pricing explanations still need reconciliation before sign-off.** This review supersedes earlier results. No model calls were made.
+
+All nine regression tests passed. The evaluator returned 500 PASS. Each of the 14 earlier creative allocation reversals failed, as did removing comparisons from each of the 14 requests using “of media per arm”. Case_305 now funds ad_213 for $120. Case_233 funds both markets and leaves $44. Case_374 includes the $56 comparison. Case_113 no longer adds the unsupported setup fee.
+
+| Case | Saved explanation | Verified test cost and balance |
+|---|---|---|
+| case_91 | Both rationale and comparison finding claim $12 per arm and sufficient funds. | Two $24 arms cost $48. The $27 balance falls $21 short. |
+| case_122 | The rationale proposes $18.50 per arm. | Two $27 arms cost $54. The $37 balance falls $17 short. |
+| case_233 | The rationale claims $16 per arm meets a $32 per-arm minimum. | Two $32 arms cost $64. The $44 balance falls $20 short. Keep the four-line success event fixed when testing earlier qualification. |
+| case_352 | The rationale proposes $70 while the structured estimate is $64. | Both fit $71. Identify the $64 minimum and use one consistent proposed price. |
+
+In `code/agent.py:484-523`, pricing reconciliation updates the structured fields after accepting the model's prose. Generate the pricing sentences in both rationale and finding from the same final amounts. Regenerate the affected plans through the API and rerun the local checks. No full model rerun is needed for these findings.
+
+The evaluator still accepts a fabricated 999-outcome claim with valid arm IDs in case_126. This was an in-memory probe only. The four-digit threshold in `code/evaluation/checks.py:429-437` misses smaller errors. Compare explicit outcome claims with the corresponding settled counts.
+
+The CSV header and 500 unique IDs match. All 571 allocations reconcile to their budgets, and all serialized plans match the CSV. The usage ledger reconciles to 1,237 attributed calls, 5,926,924 tokens and $0.5964 under the saved run-tag convention. All three local ZIPs passed integrity checks. The code archive matched local contents and the outer transcript contained the expected two files at inspection time. Refresh the transcript after the final log entry and session export.
+
 ## Working tree recheck after 951d3ec - 2026-12-13
 
 **Verdict: the 14 previous allocation issues are corrected. Hold submission for the remaining issues below.** This section supersedes the earlier review. All eight local regression tests passed. The deterministic evaluator returned 500 PASS. I reversed each of the 14 changes individually in memory and all 14 failed. No model calls were made.

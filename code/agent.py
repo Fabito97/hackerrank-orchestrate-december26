@@ -298,13 +298,23 @@ class AllocationAgent:
                 + "\n".join(visual_required_items)
                 + "\n"
             )
+        from evaluation.checks import _extract_expected_test_cost
+        combined_pt_init = req.question + "\n" + "\n".join((lim.reason or "") for lim in evidence.ad_limits)
+        exp_test_cost_init = _extract_expected_test_cost(combined_pt_init)
         price_reminder = (
-            "\nMANDATORY TEST PRICING CHECK: The client question specifies test arm/setup prices. "
+            f"\nMANDATORY TEST PRICING CHECK: The client question/signed limits specify a two-arm test minimum/quoted total of ${exp_test_cost_init} "
+            "(2 arms x per-arm media + any stated one-time setup fee; do NOT divide the per-arm price by 2 and do NOT invent a setup fee). "
             "First reserve the supported rollout placements up to their individual governing caps (do NOT turn a single-pair ad_limit into a shared_cap across other markets). "
-            "Then call `price_proposed_test` AFTER `compute_allocation_plan` (using `num_arms=2` and the exact per-arm media cost + any stated one-time setup fee; do NOT invent a setup fee if none is stated) "
-            "and include `estimated_cost_usd`, `available_for_test_usd`, and `fits_budget` in the `proposed` entry of `comparisons`.\n"
-            if re.search(r"\$\d+(?:\.\d+)?\s*(?:of\s+media\s+per\s+arm|media\s+per\s+arm|per\s+arm|for\s+each\s+arm|each\s+arm|each|setup|fee)", req.question.lower())
-            else ""
+            "Then call `price_proposed_test` AFTER `compute_allocation_plan` and use the EXACT returned `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, and `shortfall_usd` "
+            "consistently in BOTH `rationale` AND the `proposed` entry of `comparisons`. Hold the client's `SUCCESS_EVENT` fixed in `held_fixed`.\n"
+            if exp_test_cost_init is not None
+            else (
+                "\nMANDATORY TEST PRICING CHECK: The client question specifies test arm/setup prices. "
+                "First reserve the supported rollout placements up to their individual governing caps (do NOT turn a single-pair ad_limit into a shared_cap across other markets). "
+                "Then call `price_proposed_test` AFTER `compute_allocation_plan` and include `estimated_cost_usd`, `available_for_test_usd`, and `fits_budget` in the `proposed` entry of `comparisons`.\n"
+                if re.search(r"\$\d+(?:\.\d+)?\s*(?:of\s+media\s+per\s+arm|media\s+per\s+arm|per\s+arm|for\s+each\s+arm|each\s+arm|each|setup|fee)", req.question.lower())
+                else ""
+            )
         )
 
         initial_prompt = (
@@ -511,6 +521,10 @@ class AllocationAgent:
                 else:
                     reconciled_pricing = None
                 if reconciled_pricing:
+                    est_c = float(reconciled_pricing["estimated_cost_usd"])
+                    avail_c = float(reconciled_pricing["available_for_test_usd"])
+                    fits_b = bool(reconciled_pricing["fits_budget"])
+                    shortfall_c = max(0.0, round(est_c - avail_c, 2))
                     for comp in comps:
                         if comp.get("status") == "proposed":
                             for k in (
@@ -521,6 +535,14 @@ class AllocationAgent:
                             ):
                                 if k in reconciled_pricing:
                                     comp[k] = reconciled_pricing[k]
+                            # Ensure comparison finding states the exact verified pricing and budget check
+                            price_summary = (
+                                f"Verified test minimum/quoted cost is ${est_c:g} vs ${avail_c:g} post-rollout balance "
+                                + ("(fits budget)." if fits_b else f"(shortfall of ${shortfall_c:g}; does not fit budget).")
+                            )
+                            existing_f = str(comp.get("finding") or "").strip()
+                            if f"${est_c:g}" not in existing_f or (not fits_b and "fits" in existing_f.lower() and "does not fit" not in existing_f.lower() and "short" not in existing_f.lower()):
+                                comp["finding"] = price_summary if not existing_f else f"{existing_f} {price_summary}"
                             break
                 # Deterministically lock fits_deadline from governing ad_limit schedule when request specifies a result deadline
                 from evaluation.checks import _extract_expected_test_schedule

@@ -282,7 +282,8 @@ class AuditRegressionTests(unittest.TestCase):
         res = tb.compute_allocation_plan({})
         self.assertEqual(res.get("allocations"), [])
 
-        # 2. case_126 fabricated nonexistent ad IDs + 999999 outcomes must FAIL
+        # 2. case_126 fabricated nonexistent ad IDs + 999999 outcomes must FAIL,
+        #    AND valid arm IDs with fabricated 999 outcomes must ALSO FAIL (no 4-digit blind spot)
         r126 = dict(self.rows["case_126"])
         c126 = json.loads(r126["comparisons_json"])
         for c in c126:
@@ -292,6 +293,16 @@ class AuditRegressionTests(unittest.TestCase):
         r126["comparisons_json"] = json.dumps(c126)
         v126, _, _ = evaluate_case_deterministic(self.reqs["case_126"], r126, self.store, trace_dir=self.trace_dir)
         self.assertEqual(v126.verdict, "FAIL")
+
+        r126_999 = dict(self.rows["case_126"])
+        c126_999 = json.loads(r126_999["comparisons_json"])
+        for c in c126_999:
+            if c.get("status") == "analyzed":
+                c["finding"] = f"{c['arms'][0]} delivered 999 outcomes vs {c['arms'][1]}."
+        r126_999["comparisons_json"] = json.dumps(c126_999)
+        v126_999, _, _ = evaluate_case_deterministic(self.reqs["case_126"], r126_999, self.store, trace_dir=self.trace_dir)
+        self.assertEqual(v126_999.verdict, "FAIL")
+        self.assertTrue(any("999" in f for f in v126_999.failures))
 
         # 3. Removing comparisons_json fails on all "of media per arm" requests
         media_per_arm_ids = [

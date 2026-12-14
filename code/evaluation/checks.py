@@ -426,14 +426,28 @@ def _validate_analyzed_comparison(
         if matched_arms < 2:
             errs.append(f"Analyzed comparison {cid} does not reference both actual completed arms")
 
-        # Reject obviously fabricated outcome counts in finding (e.g., 999999 outcomes when max actual is small)
+        # Verify explicit outcome counts in finding against the actual settled arm counts (no 4-digit blind spot)
         if actual_outcomes:
-            max_out = max(actual_outcomes)
-            for m_out in re.finditer(r"\b(\d{4,})\s*(?:qualifying\s+)?(?:outcomes|orders|conversions|clicks|downloads|requests)", finding.lower()):
+            arm_totals: dict[str, int] = defaultdict(int)
+            for ab_row in ab_arms:
+                a = (assess_by_del or {}).get(ab_row.delivery_id)
+                if a is not None and a.qualifying_outcomes is not None:
+                    arm_totals[ab_row.arm_id] += int(a.qualifying_outcomes)
+            base_counts = list(set(actual_outcomes) | set(arm_totals.values()))
+            valid_counts: set[int] = set(base_counts)
+            valid_counts.add(sum(actual_outcomes))
+            for i in range(len(base_counts)):
+                for j in range(i + 1, len(base_counts)):
+                    valid_counts.add(abs(base_counts[i] - base_counts[j]))
+            for m_out in re.finditer(
+                r"\b(\d+)\s+(?:qualifying\s+|confirmed\s+|fulfilled\s+|completed\s+)?(?:outcomes|orders|conversions|downloads|requests|claims|transfers)\b",
+                finding.lower(),
+            ):
                 claimed = int(m_out.group(1))
-                if claimed > max(max_out * 5, 1000):
+                if not any(abs(claimed - vc) <= 1 for vc in valid_counts):
                     errs.append(
-                        f"Analyzed comparison {cid} finding claims ungrounded count {claimed} (max arm outcomes={max_out})"
+                        f"Analyzed comparison {cid} finding claims ungrounded outcome count {claimed} "
+                        f"(settled arm counts={sorted(base_counts)})"
                     )
 
     dec_rule = comp.get("decision_rule")
