@@ -304,6 +304,17 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(v126_999.verdict, "FAIL")
         self.assertTrue(any("999" in f for f in v126_999.failures))
 
+        # Valid arm IDs with fabricated $999.99 per outcome must ALSO FAIL
+        r126_cpo = dict(self.rows["case_126"])
+        c126_cpo = json.loads(r126_cpo["comparisons_json"])
+        for c in c126_cpo:
+            if c.get("status") == "analyzed":
+                c["finding"] = f"{c['arms'][0]} cost $999.99 per outcome vs {c['arms'][1]} at $999.99 per outcome."
+        r126_cpo["comparisons_json"] = json.dumps(c126_cpo)
+        v126_cpo, _, _ = evaluate_case_deterministic(self.reqs["case_126"], r126_cpo, self.store, trace_dir=self.trace_dir)
+        self.assertEqual(v126_cpo.verdict, "FAIL")
+        self.assertTrue(any("999.99" in f for f in v126_cpo.failures))
+
         # 3. Removing comparisons_json fails on all "of media per arm" requests
         media_per_arm_ids = [
             cid for cid, req in self.reqs.items() if "of media per arm" in req.question.lower()

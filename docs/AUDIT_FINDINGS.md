@@ -1,5 +1,17 @@
 # Implementation Audit Findings
 
+## Recheck of e562518 - 2026-12-14
+
+**The four pricing discrepancies are resolved.** This review supersedes the prior pricing hold. The saved rationales and structured estimates agree for cases 91 ($48 against $27), 122 ($54 against $37), 233 ($64 against $44) and 352 ($64 against $71). The rollout amounts and budget checks pass.
+
+All nine offline tests and all 500 deterministic evaluations passed. All 14 creative reversals and all 14 proposed-comparison removals failed as expected. The 999-outcome mutation in case_126 now fails. The 500 unique CSV rows match their trace plans and all 571 allocations reconcile. The usage ledger matches 1,237 calls, 5,928,583 tokens and $0.5966 under the saved run-tag convention. The ZIP files passed integrity checks and the packaged code, scored traces and reports match the checkout. No model calls were made.
+
+### Remaining review points
+
+- **Case_233 needs a clearer test design.** Its arms change the required active line count to two versus three while the fixed success event requires four active lines with completed ports. Case_352 should clarify that relaxed eligibility applies only to initial screening. For both, compare the existing message with an earlier four-line eligibility question. Keep the qualifying event, audience, placement, offer and seven-day window identical. Use confirmed cost per qualifying household and the 10% transfer-failure ceiling to decide. Preserve the verified costs and rollout.
+- **Evaluator limitation.** A local case_126 mutation claiming $999.99 per outcome for both arms still passed. The saved row did not contain this error. Check arm-level cost claims against settled spend and outcomes in addition to count validation.
+- **Documentation and packaging.** The move left broken relative links in AGENTS.md and several documents, including the dataset links in docs/problem_statement.md. The outer transcript matched the pre-review log at inspection time. Refresh it after the last development entry and finished session export.
+
 ## Final recheck of 0a62039 - 2026-12-13
 
 **Verdict: previously flagged allocations corrected. Four pricing explanations still need reconciliation before sign-off.** This review supersedes earlier results. No model calls were made.

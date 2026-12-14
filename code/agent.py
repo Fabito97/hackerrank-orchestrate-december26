@@ -306,7 +306,8 @@ class AllocationAgent:
             "(2 arms x per-arm media + any stated one-time setup fee; do NOT divide the per-arm price by 2 and do NOT invent a setup fee). "
             "First reserve the supported rollout placements up to their individual governing caps (do NOT turn a single-pair ad_limit into a shared_cap across other markets). "
             "Then call `price_proposed_test` AFTER `compute_allocation_plan` and use the EXACT returned `estimated_cost_usd`, `available_for_test_usd`, `fits_budget`, and `shortfall_usd` "
-            "consistently in BOTH `rationale` AND the `proposed` entry of `comparisons`. Hold the client's `SUCCESS_EVENT` fixed in `held_fixed`.\n"
+            "consistently in BOTH `rationale` AND the `proposed` entry of `comparisons`. "
+            "Never vary the qualifying `SUCCESS_EVENT` itself in a proposed A/B test: vary ONLY the messaging, creative, or upfront screening question while holding the qualifying event, audience, placement, offer, and measurement window identical in `held_fixed`.\n"
             if exp_test_cost_init is not None
             else (
                 "\nMANDATORY TEST PRICING CHECK: The client question specifies test arm/setup prices. "

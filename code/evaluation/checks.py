@@ -450,6 +450,31 @@ def _validate_analyzed_comparison(
                         f"(settled arm counts={sorted(base_counts)})"
                     )
 
+        # Verify explicit dollar cost-per-outcome claims against settled arm spend / outcomes
+        valid_cpos: list[float] = []
+        arm_spend: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        arm_out_dec: dict[str, int] = defaultdict(int)
+        for ab_row in ab_arms:
+            a = (assess_by_del or {}).get(ab_row.delivery_id)
+            if a is not None and a.qualifying_outcomes and a.qualifying_outcomes > 0:
+                valid_cpos.append(float(a.spend_usd / Decimal(a.qualifying_outcomes)))
+                arm_spend[ab_row.arm_id] += a.spend_usd
+                arm_out_dec[ab_row.arm_id] += int(a.qualifying_outcomes)
+        for aid_k, sp_k in arm_spend.items():
+            if arm_out_dec[aid_k] > 0:
+                valid_cpos.append(float(sp_k / Decimal(arm_out_dec[aid_k])))
+        if valid_cpos:
+            for m_cpo in re.finditer(
+                r"\$(\d+(?:\.\d+)?)\s*(?:per\s+(?:qualifying\s+|confirmed\s+|fulfilled\s+)?(?:outcome|order|conversion|download|request|claim|transfer|household)|/\s*(?:outcome|order|conversion|cpa|cpo))",
+                finding.lower(),
+            ):
+                claimed_cpo = float(m_cpo.group(1))
+                if not any(abs(claimed_cpo - vc) <= max(0.15, vc * 0.02) for vc in valid_cpos):
+                    errs.append(
+                        f"Analyzed comparison {cid} finding claims ungrounded cost-per-outcome ${claimed_cpo:.2f} "
+                        f"(settled arm CPOs={[round(v, 2) for v in sorted(set(valid_cpos))]})"
+                    )
+
     dec_rule = comp.get("decision_rule")
     has_consequence = (
         (isinstance(dec_rule, str) and len(dec_rule.strip()) >= 8)
